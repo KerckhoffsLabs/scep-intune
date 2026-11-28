@@ -500,3 +500,34 @@ func TestAllowUnsignedHintOnlyForSecrets(t *testing.T) {
 		t.Fatalf("err = %v, want intune.tenant_id named without the allow_unsigned hint", err)
 	}
 }
+
+// Defaults fill only what the file leaves empty: an explicit logging output
+// and level are kept.
+func TestLoggingDefaults(t *testing.T) {
+	clearEnv(t)
+	base := `
+intune:
+  tenant_id: "t"
+  client_id: "c"
+  client_secret: "s"
+`
+	cfg, err := Load(writeConfig(t, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := cfg.Logging; l.Output != "stdout" || l.Format != "json" || l.Level != "info" {
+		t.Errorf("defaults = %+v, want stdout/json/info", l)
+	}
+	cfg, err = Load(writeConfig(t, base+`
+logging:
+  output: stderr
+  format: text
+  level: debug
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := cfg.Logging; l.Output != "stderr" || l.Format != "text" || l.Level != "debug" {
+		t.Errorf("explicit = %+v, want stderr/text/debug", l)
+	}
+}
