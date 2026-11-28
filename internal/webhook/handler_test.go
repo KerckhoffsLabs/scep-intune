@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/big"
 	"net/http"
@@ -185,6 +186,7 @@ func TestHResult(t *testing.T) {
 		2:                 2,
 		-2147024809:       -2147024809,
 		math.MaxInt32:     math.MaxInt32,
+		math.MinInt32:     math.MinInt32,
 		math.MaxInt32 + 1: hResultFail,
 		math.MinInt32 - 1: hResultFail,
 	} {
@@ -401,6 +403,34 @@ func TestErrorResponsesNeverAllow(t *testing.T) {
 			}
 			if body := rec.Body.String(); strings.Contains(strings.ReplaceAll(body, " ", ""), `"allow":true`) {
 				t.Errorf("error response allows: %q", body)
+			}
+		})
+	}
+}
+
+// The log reports the outcome Intune was actually told: an empty certificate is
+// a failure there, so it must not be logged as a success.
+func TestNotifyLogsOutcome(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cert any
+		want string
+	}{
+		"certificate":       {cert: map[string]any{"raw": testCertDER(t)}, want: `"success":true`},
+		"empty certificate": {cert: map[string]any{"raw": []byte{}}, want: `"success":false`},
+		"no certificate":    {want: `"success":false`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			body := map[string]any{"scepTransactionID": "txn-13"}
+			if tc.cert != nil {
+				body["x509Certificate"] = tc.cert
+			}
+			rec := do(New(&fakeIntune{}, testSecret, testSecret, slog.New(slog.NewJSONHandler(&buf, nil))), signed("/notify", body))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("code = %d body %q", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(buf.String(), tc.want) {
+				t.Errorf("log lacks %s:\n%s", tc.want, buf.String())
 			}
 		})
 	}

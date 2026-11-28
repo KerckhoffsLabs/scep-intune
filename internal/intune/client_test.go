@@ -222,7 +222,9 @@ func TestNotifyFailureNon200(t *testing.T) {
 // device retries, never a rejection (which would deny it) nor an allow. The
 // body is ignored even when it looks like a success.
 func TestValidateHTTPErrorIsNotRejection(t *testing.T) {
-	for _, status := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+	// 300 and 400 are the first codes past each boundary; Go's client does not
+	// follow a 300, so its body reaches the bridge.
+	for _, status := range []int{http.StatusMultipleChoices, http.StatusBadRequest, http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
 		err := newTestClient(serveValidate(t, status, `{"code":"Success"}`)).Validate(context.Background(), "txn", []byte("der"))
 		if err == nil || errors.Is(err, ErrRejected) || !strings.Contains(err.Error(), strconv.Itoa(status)) {
 			t.Errorf("HTTP %d: err = %v, want a non-rejection error naming the status", status, err)
@@ -293,6 +295,13 @@ func TestDiscoveryFailures(t *testing.T) {
 		"http error": {
 			handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) },
 			want:    "discovery returned HTTP 403",
+		},
+		"http 400": {
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(discoveryResponse{Value: []endpoint{{ProviderName: validationServiceName, URI: "https://intune.example"}}})
+			},
+			want: "discovery returned HTTP 400",
 		},
 		"invalid json": {
 			handler: func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{") },

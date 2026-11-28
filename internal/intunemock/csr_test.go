@@ -1,12 +1,19 @@
 package intunemock
 
 import (
+	"encoding/asn1"
 	"strings"
 	"testing"
 )
 
 func TestChallengeFromCSR(t *testing.T) {
 	valid := csrWithChallenge(t, "ok-1")
+	// An unrelated attribute (unstructuredName) before the challenge is skipped.
+	name, _ := asn1.MarshalWithParams("device", "printable")
+	challenge, _ := asn1.MarshalWithParams("ok-2", "printable")
+	other := csrAttr(t, asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 2}, name)
+	withOther := csrWithAttrs(t, append(append([]byte{}, other...), csrAttr(t, oidChallengePassword, challenge)...))
+	onlyOther := csrWithAttrs(t, other)
 	for _, tc := range []struct {
 		name    string
 		der     []byte
@@ -16,6 +23,8 @@ func TestChallengeFromCSR(t *testing.T) {
 		{name: "printable challenge", der: valid, want: "ok-1"},
 		{name: "utf8 challenge", der: csrWithChallengeEncoding(t, "ok-é", "utf8"), want: "ok-é"},
 		{name: "no attributes", der: csrWithChallenge(t, ""), want: ""},
+		{name: "other attribute first", der: withOther, want: "ok-2"},
+		{name: "only other attribute", der: onlyOther, want: ""},
 		{name: "empty input", der: nil, wantErr: true},
 		{name: "truncated", der: valid[:len(valid)/2], wantErr: true},
 		{name: "trailing garbage", der: append(append([]byte{}, valid...), 0x00, 0x01), wantErr: true},

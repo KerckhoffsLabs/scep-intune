@@ -120,7 +120,8 @@ func (h *handler) handleNotify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var err error
-	if req.X509Certificate != nil && len(req.X509Certificate.Raw) > 0 {
+	success := req.X509Certificate != nil && len(req.X509Certificate.Raw) > 0
+	if success {
 		var cert *x509.Certificate
 		if cert, err = x509.ParseCertificate(req.X509Certificate.Raw); err != nil {
 			http.Error(w, "invalid certificate", http.StatusBadRequest)
@@ -135,7 +136,7 @@ func (h *handler) handleNotify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "intune upstream error", http.StatusBadGateway)
 		return
 	}
-	h.log.Info("intune notified", "transactionID", req.SCEPTransactionID, "success", req.X509Certificate != nil)
+	h.log.Info("intune notified", "transactionID", req.SCEPTransactionID, "success", success)
 	writeAllow(w, true)
 }
 

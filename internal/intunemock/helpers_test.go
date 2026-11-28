@@ -36,6 +36,30 @@ func csrWithChallenge(t testing.TB, challenge string) []byte {
 // the given asn1 string type ("printable" or "utf8").
 func csrWithChallengeEncoding(t testing.TB, challenge, encoding string) []byte {
 	t.Helper()
+	if challenge == "" {
+		return csrWithAttrs(t, nil)
+	}
+	val, _ := asn1.MarshalWithParams(challenge, encoding)
+	return csrWithAttrs(t, csrAttr(t, oidChallengePassword, val))
+}
+
+// csrAttr encodes a PKCS#10 attribute: type and a SET holding values.
+func csrAttr(t testing.TB, oid asn1.ObjectIdentifier, values []byte) []byte {
+	t.Helper()
+	attr, err := asn1.Marshal(struct {
+		Type   asn1.ObjectIdentifier
+		Values asn1.RawValue
+	}{oid, asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: values}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return attr
+}
+
+// csrWithAttrs returns a DER PKCS#10 whose attributes are the concatenated,
+// already encoded attrs.
+func csrWithAttrs(t testing.TB, attrs []byte) []byte {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -62,17 +86,8 @@ func csrWithChallengeEncoding(t testing.TB, challenge, encoding string) []byte {
 	if _, err := asn1.Unmarshal(outer.Info.FullBytes, &info); err != nil {
 		t.Fatal(err)
 	}
-	attrs := []byte{}
-	if challenge != "" {
-		val, _ := asn1.MarshalWithParams(challenge, encoding)
-		attr, err := asn1.Marshal(struct {
-			Type   asn1.ObjectIdentifier
-			Values asn1.RawValue
-		}{oidChallengePassword, asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: val}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		attrs = attr
+	if attrs == nil {
+		attrs = []byte{}
 	}
 	newInfo, err := asn1.Marshal(struct {
 		Version int

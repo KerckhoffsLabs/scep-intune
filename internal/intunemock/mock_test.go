@@ -310,6 +310,14 @@ func TestTokenMalformedRequests(t *testing.T) {
 	}{
 		"undecodable form": {body: "grant_type=%zz", code: http.StatusBadRequest, want: "invalid_request"},
 		"body too large":   {body: "grant_type=" + strings.Repeat("x", maxBodyBytes+1), code: http.StatusRequestEntityTooLarge, want: "too large"},
+		"no client_secret": {
+			body: url.Values{"grant_type": {"client_credentials"}, "client_id": {"c"}, "scope": {"https://api.manage.microsoft.com/.default"}}.Encode(),
+			code: http.StatusUnauthorized, want: "invalid_client",
+		},
+		"no client_id": {
+			body: url.Values{"grant_type": {"client_credentials"}, "client_secret": {"s"}, "scope": {"https://api.manage.microsoft.com/.default"}}.Encode(),
+			code: http.StatusUnauthorized, want: "invalid_client",
+		},
 		"no scope": {
 			body: url.Values{"grant_type": {"client_credentials"}, "client_id": {"c"}, "client_secret": {"s"}}.Encode(),
 			code: http.StatusBadRequest, want: "invalid_scope",
