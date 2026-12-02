@@ -101,8 +101,8 @@ func run(parent context.Context, args []string, lookupEnv func(string) (string, 
 		AppID:           *appID,
 		ClientID:        *clientID,
 		ClientSecret:    *clientSecret,
-		MaxRecords:      *maxRecords,
 		ClientAssertion: *clientAssertion,
+		MaxRecords:      *maxRecords,
 	})
 	logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Info("request", "method", r.Method, "path", r.URL.Path)
