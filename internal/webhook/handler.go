@@ -19,16 +19,21 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"time"
 
 	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
 )
 
 // maxBody caps a webhook request body. step-ca webhook payloads are small.
 const maxBody = 1 << 20
+
+// DefaultMaxRequestAge is used when Options.MaxRequestAge is zero.
+const DefaultMaxRequestAge = 5 * time.Minute
 
 // Validator is the Intune-facing behavior the handler needs. *intune.Client
 // satisfies it.
@@ -40,11 +45,14 @@ type Validator interface {
 
 // request is the subset of step-ca's webhook.RequestBody this bridge consumes.
 type request struct {
-	X509CertificateRequest *rawCert `json:"x509CertificateRequest"`
-	X509Certificate        *rawCert `json:"x509Certificate"`
-	SCEPTransactionID      string   `json:"scepTransactionID"`
-	SCEPErrorCode          int      `json:"scepErrorCode"`
-	SCEPErrorDescription   string   `json:"scepErrorDescription"`
+	// Timestamp is set by step-ca when it signs the request; it is covered by
+	// the signature, so it bounds how long a captured request can be replayed.
+	Timestamp              time.Time `json:"timestamp"`
+	X509CertificateRequest *rawCert  `json:"x509CertificateRequest"`
+	X509Certificate        *rawCert  `json:"x509Certificate"`
+	SCEPTransactionID      string    `json:"scepTransactionID"`
+	SCEPErrorCode          int       `json:"scepErrorCode"`
+	SCEPErrorDescription   string    `json:"scepErrorDescription"`
 }
 
 // rawCert holds the DER bytes step-ca includes for a CSR or certificate.
@@ -57,27 +65,79 @@ type response struct {
 	Allow bool `json:"allow"`
 }
 
+// Options configure the handler.
+type Options struct {
+	// ValidateSecret and NotifySecret are the raw (decoded) HMAC keys for the
+	// SCEPCHALLENGE and NOTIFYING webhooks respectively. step-ca generates a
+	// distinct secret per webhook, so each endpoint is verified with its own.
+	// Both are required unless AllowUnsigned is set.
+	ValidateSecret, NotifySecret []byte
+	// AllowUnsigned lets a secret be empty: that endpoint then accepts
+	// requests signed with an empty key, which anyone can compute, so it is
+	// not authenticated. For ca.json-managed provisioners on a trusted network
+	// only (config webhook.allow_unsigned).
+	AllowUnsigned bool
+	// MaxRequestAge bounds the difference between step-ca's signed request
+	// timestamp and the local clock, in either direction. Default 5m.
+	MaxRequestAge time.Duration
+	// Log receives request logs; default slog.Default().
+	Log *slog.Logger
+	// Now returns the current time; default time.Now. For tests.
+	Now func() time.Time
+}
+
 type handler struct {
 	intune         Validator
 	validateSecret []byte
 	notifySecret   []byte
+	allowUnsigned  bool
+	maxAge         time.Duration
+	now            func() time.Time
 	log            *slog.Logger
 }
 
-// New returns an http.Handler serving /validate, /notify, and /healthz.
-// validateSecret and notifySecret are the raw (decoded) HMAC keys for the
-// SCEPCHALLENGE and NOTIFYING webhooks respectively — step-ca generates a
-// distinct secret per webhook, so each endpoint is verified with its own.
-func New(v Validator, validateSecret, notifySecret []byte, log *slog.Logger) http.Handler {
-	if log == nil {
-		log = slog.Default()
+// New returns an http.Handler serving POST /validate, POST /notify and
+// GET /healthz. It refuses an empty secret, which would not authenticate
+// requests, unless opts.AllowUnsigned is set.
+func New(v Validator, opts Options) (http.Handler, error) {
+	for name, k := range map[string][]byte{"validate": opts.ValidateSecret, "notify": opts.NotifySecret} {
+		if len(k) == 0 && !opts.AllowUnsigned {
+			return nil, fmt.Errorf("webhook: the %s secret is empty and AllowUnsigned is not set", name)
+		}
 	}
-	h := &handler{intune: v, validateSecret: validateSecret, notifySecret: notifySecret, log: log}
+	h := &handler{
+		intune:         v,
+		validateSecret: opts.ValidateSecret,
+		notifySecret:   opts.NotifySecret,
+		allowUnsigned:  opts.AllowUnsigned,
+		maxAge:         opts.MaxRequestAge,
+		now:            opts.Now,
+		log:            opts.Log,
+	}
+	if h.maxAge <= 0 {
+		h.maxAge = DefaultMaxRequestAge
+	}
+	if h.now == nil {
+		h.now = time.Now
+	}
+	if h.log == nil {
+		h.log = slog.Default()
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/validate", h.handleValidate)
-	mux.HandleFunc("/notify", h.handleNotify)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	return mux
+	mux.HandleFunc("POST /validate", h.handleValidate)
+	mux.HandleFunc("POST /notify", h.handleNotify)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	return securityHeaders(mux), nil
+}
+
+// securityHeaders marks every response as uncacheable and not to be sniffed.
+// Responses carry issuance decisions; no intermediary should store them.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // handleValidate bridges a SCEPCHALLENGE webhook to Intune challenge validation.
@@ -88,6 +148,13 @@ func (h *handler) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.X509CertificateRequest == nil || len(req.X509CertificateRequest.Raw) == 0 {
 		http.Error(w, "missing certificate request", http.StatusBadRequest)
+		return
+	}
+	// The CSR must at least parse: Intune matches its challenge against it,
+	// and step-ca will sign what it describes.
+	if _, err := x509.ParseCertificateRequest(req.X509CertificateRequest.Raw); err != nil {
+		h.log.Warn("unparseable certificate request", "transactionID", req.SCEPTransactionID, "err", err)
+		http.Error(w, "invalid certificate request", http.StatusBadRequest)
 		return
 	}
 	err := h.intune.Validate(r.Context(), req.SCEPTransactionID, req.X509CertificateRequest.Raw)
@@ -140,19 +207,22 @@ func (h *handler) handleNotify(w http.ResponseWriter, r *http.Request) {
 	writeAllow(w, true)
 }
 
-// read enforces POST, verifies the step-ca webhook signature, and decodes the
-// body. It writes the error response and returns ok=false on any failure.
+// read verifies the step-ca webhook signature and the request's freshness,
+// and decodes the body. It writes the error response and returns ok=false on
+// any failure. Nothing from the body is trusted, or logged, before the
+// signature has been verified.
 func (h *handler) read(w http.ResponseWriter, r *http.Request, secret []byte) (*request, bool) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return nil, false
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return nil, false
+		}
 		http.Error(w, "read error", http.StatusBadRequest)
 		return nil, false
 	}
-	if !verifySignature(secret, body, r.Header.Get("X-Smallstep-Signature")) {
+	if !verifySignature(secret, body, r.Header.Get("X-Smallstep-Signature"), h.allowUnsigned) {
 		h.log.Warn("invalid webhook signature", "remote", r.RemoteAddr, "path", r.URL.Path)
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return nil, false
@@ -162,14 +232,33 @@ func (h *handler) read(w http.ResponseWriter, r *http.Request, secret []byte) (*
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return nil, false
 	}
-	h.log.Info("webhook request", "path", r.URL.Path, "transactionID", req.SCEPTransactionID)
+	// The signature covers the timestamp, so an old request replayed verbatim
+	// is refused here. step-ca's one retry re-sends the same body a second
+	// later, well inside the window.
+	if age := h.now().Sub(req.Timestamp); req.Timestamp.IsZero() || age > h.maxAge || age < -h.maxAge {
+		h.log.Warn("stale or missing webhook timestamp", "remote", r.RemoteAddr, "path", r.URL.Path,
+			"timestamp", req.Timestamp, "maxAge", h.maxAge)
+		http.Error(w, "stale request", http.StatusUnauthorized)
+		return nil, false
+	}
+	if req.SCEPTransactionID == "" {
+		http.Error(w, "missing scepTransactionID", http.StatusBadRequest)
+		return nil, false
+	}
+	h.log.Info("webhook request", "path", r.URL.Path, "transactionID", req.SCEPTransactionID,
+		"webhookID", r.Header.Get("X-Smallstep-Webhook-ID"), "requestID", r.Header.Get("X-Request-Id"))
 	return &req, true
 }
 
 // verifySignature checks step-ca's X-Smallstep-Signature: hex(HMAC-SHA256(secret, body)).
-func verifySignature(secret, body []byte, sigHex string) bool {
+// An empty secret never verifies, since HMAC with an empty key is computable by
+// anyone, unless allowEmpty says the operator accepted that (allow_unsigned).
+func verifySignature(secret, body []byte, sigHex string, allowEmpty bool) bool {
+	if len(secret) == 0 && !allowEmpty {
+		return false
+	}
 	got, err := hex.DecodeString(sigHex)
-	if err != nil || len(got) == 0 {
+	if err != nil || len(got) != sha256.Size {
 		return false
 	}
 	mac := hmac.New(sha256.New, secret)
@@ -183,13 +272,20 @@ func writeAllow(w http.ResponseWriter, allow bool) {
 }
 
 // hResultFail is E_FAIL (0x80004005), reported when step-ca's error code
-// doesn't fit Intune's 32-bit hResult.
+// can't stand for a failure in Intune's 32-bit hResult.
 const hResultFail int32 = -2147467259
 
-// hResult converts step-ca's SCEP error code to Intune's int32 hResult without
-// wrapping an out-of-range value into an unrelated code.
+// hResult converts step-ca's SCEP error code to Intune's int32 hResult for a
+// failure notification. Only a negative value, a failure code in the HRESULT
+// convention, is passed through. 0 and positive values are success codes
+// there (0 is S_OK), so they become E_FAIL: step-ca (v0.30.2) reports every
+// SCEP failure with code 0 (scep/api/api.go, the NotifyFailure call after
+// SignCSR fails). How Intune treats a failure notification carrying a success
+// code is not documented; E_FAIL makes the failure unambiguous. A value below
+// the int32 range becomes E_FAIL too, rather than wrapping into an unrelated
+// code.
 func hResult(code int) int32 {
-	if code < math.MinInt32 || code > math.MaxInt32 {
+	if code >= 0 || code < math.MinInt32 {
 		return hResultFail
 	}
 	return int32(code)

@@ -55,15 +55,76 @@ func (f *fakeIntune) NotifyFailure(_ context.Context, txn string, csr []byte, hR
 	return f.notifyErr
 }
 
-var testSecret = []byte("test-secret")
+var (
+	validateSecret = bytes.Repeat([]byte{'v'}, 64)
+	notifySecret   = bytes.Repeat([]byte{'n'}, 64)
+	testNow        = time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+)
 
-func signed(path string, body any) *http.Request {
-	b, _ := json.Marshal(body)
-	mac := hmac.New(sha256.New, testSecret)
-	mac.Write(b)
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, bytes.NewReader(b))
+// newHandlerWith builds a handler from opts, filling in the test secrets and a
+// fixed clock where opts leaves them unset.
+func newHandlerWith(t *testing.T, v Validator, opts Options) http.Handler {
+	t.Helper()
+	if opts.ValidateSecret == nil && !opts.AllowUnsigned {
+		opts.ValidateSecret = validateSecret
+	}
+	if opts.NotifySecret == nil && !opts.AllowUnsigned {
+		opts.NotifySecret = notifySecret
+	}
+	if opts.Now == nil {
+		opts.Now = func() time.Time { return testNow }
+	}
+	h, err := New(v, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// newHandler builds a handler with the test secrets and a fixed clock.
+func newHandler(t *testing.T, v Validator) http.Handler {
+	t.Helper()
+	return newHandlerWith(t, v, Options{})
+}
+
+// testCSR is a real DER PKCS#10 request.
+var testCSR = func() []byte {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "dev"}}, key)
+	if err != nil {
+		panic(err)
+	}
+	return der
+}()
+
+// signRaw signs body with secret, as step-ca does, for a POST to path.
+func signRaw(secret []byte, path string, body []byte) *http.Request {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(body)
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, bytes.NewReader(body))
 	req.Header.Set("X-Smallstep-Signature", hex.EncodeToString(mac.Sum(nil)))
 	return req
+}
+
+// signedWith signs body (with a timestamp added unless it has one) for path.
+func signedWith(secret []byte, path string, body map[string]any) *http.Request {
+	if _, ok := body["timestamp"]; !ok {
+		body["timestamp"] = testNow
+	}
+	b, _ := json.Marshal(body)
+	return signRaw(secret, path, b)
+}
+
+// signed signs body with the secret step-ca would use for path.
+func signed(path string, body map[string]any) *http.Request {
+	secret := validateSecret
+	if path == "/notify" {
+		secret = notifySecret
+	}
+	return signedWith(secret, path, body)
 }
 
 // allowed decodes a {"allow": ...} reply, failing the test on any other body.
@@ -84,8 +145,8 @@ func do(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
 
 func TestValidateAllow(t *testing.T) {
 	fi := &fakeIntune{}
-	rec := do(New(fi, testSecret, testSecret, nil), signed("/validate", map[string]any{
-		"x509CertificateRequest": map[string]any{"raw": []byte("csr")},
+	rec := do(newHandler(t, fi), signed("/validate", map[string]any{
+		"x509CertificateRequest": map[string]any{"raw": testCSR},
 		"scepTransactionID":      "txn-1",
 	}))
 	if rec.Code != http.StatusOK {
@@ -98,15 +159,15 @@ func TestValidateAllow(t *testing.T) {
 	if !resp.Allow {
 		t.Error("allow = false, want true")
 	}
-	if fi.lastTxn != "txn-1" || string(fi.lastCSR) != "csr" {
+	if fi.lastTxn != "txn-1" || !bytes.Equal(fi.lastCSR, testCSR) {
 		t.Errorf("txn=%q csr=%q", fi.lastTxn, fi.lastCSR)
 	}
 }
 
 func TestValidateRejectedDenies(t *testing.T) {
 	fi := &fakeIntune{validateErr: fmt.Errorf("%w: ChallengeExpired", intune.ErrRejected)}
-	rec := do(New(fi, testSecret, testSecret, nil), signed("/validate", map[string]any{
-		"x509CertificateRequest": map[string]any{"raw": []byte("csr")},
+	rec := do(newHandler(t, fi), signed("/validate", map[string]any{
+		"x509CertificateRequest": map[string]any{"raw": testCSR},
 		"scepTransactionID":      "txn-2",
 	}))
 	if rec.Code != http.StatusOK {
@@ -121,8 +182,8 @@ func TestValidateRejectedDenies(t *testing.T) {
 
 func TestValidateTransientErrorIs502(t *testing.T) {
 	fi := &fakeIntune{validateErr: fmt.Errorf("intune: returned HTTP 503")}
-	rec := do(New(fi, testSecret, testSecret, nil), signed("/validate", map[string]any{
-		"x509CertificateRequest": map[string]any{"raw": []byte("csr")},
+	rec := do(newHandler(t, fi), signed("/validate", map[string]any{
+		"x509CertificateRequest": map[string]any{"raw": testCSR},
 		"scepTransactionID":      "txn-3",
 	}))
 	if rec.Code != http.StatusBadGateway {
@@ -134,7 +195,7 @@ func TestInvalidSignatureRejected(t *testing.T) {
 	fi := &fakeIntune{}
 	req := signed("/validate", map[string]any{"scepTransactionID": "x"})
 	req.Header.Set("X-Smallstep-Signature", "deadbeef") // tamper
-	rec := do(New(fi, testSecret, testSecret, nil), req)
+	rec := do(newHandler(t, fi), req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("code = %d, want 401", rec.Code)
 	}
@@ -145,10 +206,10 @@ func TestInvalidSignatureRejected(t *testing.T) {
 
 func TestNotifyFailureWhenNoCert(t *testing.T) {
 	fi := &fakeIntune{}
-	rec := do(New(fi, testSecret, testSecret, nil), signed("/notify", map[string]any{
+	rec := do(newHandler(t, fi), signed("/notify", map[string]any{
 		"x509CertificateRequest": map[string]any{"raw": []byte("csr")},
 		"scepTransactionID":      "txn-4",
-		"scepErrorCode":          5,
+		"scepErrorCode":          -2147024809,
 		"scepErrorDescription":   "boom",
 	}))
 	if rec.Code != http.StatusOK || !allowed(t, rec) {
@@ -157,15 +218,15 @@ func TestNotifyFailureWhenNoCert(t *testing.T) {
 	if got := strings.Join(fi.calls, ","); got != "failure" {
 		t.Fatalf("calls = %s, want failure", got)
 	}
-	if fi.lastTxn != "txn-4" || string(fi.lastCSR) != "csr" || fi.lastHResult != 5 || fi.lastDesc != "boom" {
-		t.Errorf("txn=%q csr=%q hResult=%d desc=%q, want txn-4, csr, 5, boom", fi.lastTxn, fi.lastCSR, fi.lastHResult, fi.lastDesc)
+	if fi.lastTxn != "txn-4" || string(fi.lastCSR) != "csr" || fi.lastHResult != -2147024809 || fi.lastDesc != "boom" {
+		t.Errorf("txn=%q csr=%q hResult=%d desc=%q, want txn-4, csr, -2147024809, boom", fi.lastTxn, fi.lastCSR, fi.lastHResult, fi.lastDesc)
 	}
 }
 
 // An empty certificate is no certificate: step-ca reports a failure.
 func TestNotifyEmptyCertIsFailure(t *testing.T) {
 	fi := &fakeIntune{}
-	rec := do(New(fi, testSecret, testSecret, nil), signed("/notify", map[string]any{
+	rec := do(newHandler(t, fi), signed("/notify", map[string]any{
 		"x509Certificate":   map[string]any{"raw": []byte{}},
 		"scepTransactionID": "txn-12",
 		"scepErrorCode":     2,
@@ -178,14 +239,17 @@ func TestNotifyEmptyCertIsFailure(t *testing.T) {
 	}
 }
 
-// step-ca's SCEP error code is an int; Intune's hResult is an int32. A value
+// step-ca's SCEP error code is an int (0 on every failure step-ca v0.30 reports); Intune's hResult is an int32. A value
 // out of range must not wrap around into an unrelated code.
 func TestHResult(t *testing.T) {
 	for in, want := range map[int]int32{
-		0:                 0,
-		2:                 2,
-		-2147024809:       -2147024809,
-		math.MaxInt32:     math.MaxInt32,
+		// 0 and positive values are success codes in the HRESULT convention
+		// (0 is S_OK): a failure is never reported with one.
+		0:                 hResultFail,
+		2:                 hResultFail,
+		math.MaxInt32:     hResultFail,
+		-2147024809:       -2147024809, // E_INVALIDARG, a failure code, kept
+		-1:                -1,
 		math.MinInt32:     math.MinInt32,
 		math.MaxInt32 + 1: hResultFail,
 		math.MinInt32 - 1: hResultFail,
@@ -219,7 +283,7 @@ func testCertDER(t *testing.T) []byte {
 
 func TestNotifySuccessWithCert(t *testing.T) {
 	fi := &fakeIntune{}
-	rec := do(New(fi, testSecret, testSecret, nil), signed("/notify", map[string]any{
+	rec := do(newHandler(t, fi), signed("/notify", map[string]any{
 		"x509CertificateRequest": map[string]any{"raw": []byte("csr")},
 		"x509Certificate":        map[string]any{"raw": testCertDER(t)},
 		"scepTransactionID":      "txn-5",
@@ -238,7 +302,7 @@ func TestNotifySuccessWithCert(t *testing.T) {
 // A certificate step-ca sends must parse; Intune is not told anything otherwise.
 func TestNotifyInvalidCertificate(t *testing.T) {
 	fi := &fakeIntune{}
-	rec := do(New(fi, testSecret, testSecret, nil), signed("/notify", map[string]any{
+	rec := do(newHandler(t, fi), signed("/notify", map[string]any{
 		"x509Certificate":   map[string]any{"raw": []byte("not a certificate")},
 		"scepTransactionID": "txn-6",
 	}))
@@ -258,7 +322,7 @@ func TestNotifyUpstreamErrorIs502(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fi := &fakeIntune{notifyErr: errors.New("intune: returned HTTP 503")}
-			if rec := do(New(fi, testSecret, testSecret, nil), signed("/notify", body)); rec.Code != http.StatusBadGateway {
+			if rec := do(newHandler(t, fi), signed("/notify", body)); rec.Code != http.StatusBadGateway {
 				t.Fatalf("code = %d, want 502", rec.Code)
 			}
 		})
@@ -269,7 +333,7 @@ func TestNotifyUpstreamErrorIs502(t *testing.T) {
 // /validate secret is refused.
 func TestNotifyUsesItsOwnSecret(t *testing.T) {
 	fi := &fakeIntune{}
-	rec := do(New(fi, testSecret, []byte("other-secret"), nil), signed("/notify", map[string]any{"scepTransactionID": "txn-9"}))
+	rec := do(newHandler(t, fi), signedWith(validateSecret, "/notify", map[string]any{"scepTransactionID": "txn-9"}))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("code = %d, want 401", rec.Code)
 	}
@@ -285,7 +349,7 @@ func TestValidateMissingCSR(t *testing.T) {
 		"empty":  {"scepTransactionID": "txn-11", "x509CertificateRequest": map[string]any{"raw": []byte{}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if rec := do(New(fi, testSecret, testSecret, nil), signed("/validate", body)); rec.Code != http.StatusBadRequest {
+			if rec := do(newHandler(t, fi), signed("/validate", body)); rec.Code != http.StatusBadRequest {
 				t.Fatalf("code = %d, want 400", rec.Code)
 			}
 		})
@@ -298,7 +362,7 @@ func TestValidateMissingCSR(t *testing.T) {
 func TestOnlyPOST(t *testing.T) {
 	for _, path := range []string{"/validate", "/notify"} {
 		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil)
-		if rec := do(New(&fakeIntune{}, testSecret, testSecret, nil), req); rec.Code != http.StatusMethodNotAllowed {
+		if rec := do(newHandler(t, &fakeIntune{}), req); rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("GET %s: code = %d, want 405", path, rec.Code)
 		}
 	}
@@ -306,13 +370,9 @@ func TestOnlyPOST(t *testing.T) {
 
 // A correctly signed body that isn't JSON is a 400, not a crash or an allow.
 func TestInvalidJSONBody(t *testing.T) {
-	body := []byte("{not json")
-	mac := hmac.New(sha256.New, testSecret)
-	mac.Write(body)
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/validate", bytes.NewReader(body))
-	req.Header.Set("X-Smallstep-Signature", hex.EncodeToString(mac.Sum(nil)))
+	req := signRaw(validateSecret, "/validate", []byte("{not json"))
 	fi := &fakeIntune{}
-	if rec := do(New(fi, testSecret, testSecret, nil), req); rec.Code != http.StatusBadRequest {
+	if rec := do(newHandler(t, fi), req); rec.Code != http.StatusBadRequest {
 		t.Fatalf("code = %d, want 400", rec.Code)
 	}
 	if len(fi.calls) != 0 {
@@ -326,7 +386,7 @@ func (failingReader) Read([]byte) (int, error) { return 0, errors.New("connectio
 
 func TestBodyReadError(t *testing.T) {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/validate", failingReader{})
-	if rec := do(New(&fakeIntune{}, testSecret, testSecret, nil), req); rec.Code != http.StatusBadRequest {
+	if rec := do(newHandler(t, &fakeIntune{}), req); rec.Code != http.StatusBadRequest {
 		t.Fatalf("code = %d, want 400", rec.Code)
 	}
 }
@@ -334,14 +394,14 @@ func TestBodyReadError(t *testing.T) {
 func TestMissingSignatureRejected(t *testing.T) {
 	req := signed("/validate", map[string]any{"scepTransactionID": "x"})
 	req.Header.Del("X-Smallstep-Signature")
-	if rec := do(New(&fakeIntune{}, testSecret, testSecret, nil), req); rec.Code != http.StatusUnauthorized {
+	if rec := do(newHandler(t, &fakeIntune{}), req); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("code = %d, want 401", rec.Code)
 	}
 }
 
 func TestHealthz(t *testing.T) {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil)
-	if rec := do(New(&fakeIntune{}, testSecret, testSecret, nil), req); rec.Code != http.StatusOK {
+	if rec := do(newHandler(t, &fakeIntune{}), req); rec.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200", rec.Code)
 	}
 }
@@ -351,8 +411,8 @@ func TestHealthz(t *testing.T) {
 // allow.
 func TestValidateUsesItsOwnSecret(t *testing.T) {
 	fi := &fakeIntune{}
-	rec := do(New(fi, []byte("other-secret"), testSecret, nil), signed("/validate", map[string]any{
-		"x509CertificateRequest": map[string]any{"raw": []byte("csr")},
+	rec := do(newHandler(t, fi), signedWith(notifySecret, "/validate", map[string]any{
+		"x509CertificateRequest": map[string]any{"raw": testCSR},
 		"scepTransactionID":      "txn-13",
 	}))
 	if rec.Code != http.StatusUnauthorized {
@@ -366,18 +426,13 @@ func TestValidateUsesItsOwnSecret(t *testing.T) {
 // Every refusal is fail-closed: no error response, whatever its cause, carries
 // "allow": true.
 func TestErrorResponsesNeverAllow(t *testing.T) {
-	sign := func(path string, body []byte) *http.Request {
-		mac := hmac.New(sha256.New, testSecret)
-		mac.Write(body)
-		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, bytes.NewReader(body))
-		req.Header.Set("X-Smallstep-Signature", hex.EncodeToString(mac.Sum(nil)))
-		return req
-	}
 	badSig := signed("/validate", map[string]any{"scepTransactionID": "x"})
 	badSig.Header.Set("X-Smallstep-Signature", "deadbeef")
 	noSig := signed("/validate", map[string]any{"scepTransactionID": "x"})
 	noSig.Header.Del("X-Smallstep-Signature")
-	csr := map[string]any{"x509CertificateRequest": map[string]any{"raw": []byte("csr")}}
+	csr := func() map[string]any {
+		return map[string]any{"x509CertificateRequest": map[string]any{"raw": testCSR}, "scepTransactionID": "txn"}
+	}
 	upstream := errors.New("intune: returned HTTP 503")
 
 	for _, tc := range []struct {
@@ -387,17 +442,20 @@ func TestErrorResponsesNeverAllow(t *testing.T) {
 		code int
 	}{
 		{"bad signature", &fakeIntune{}, badSig, http.StatusUnauthorized},
+		{"stale", &fakeIntune{}, signed("/validate", map[string]any{"timestamp": testNow.Add(-time.Hour), "scepTransactionID": "x"}), http.StatusUnauthorized},
+		{"unparseable CSR", &fakeIntune{}, signed("/validate", map[string]any{"x509CertificateRequest": map[string]any{"raw": []byte("csr")}, "scepTransactionID": "x"}), http.StatusBadRequest},
+		{"too large", &fakeIntune{}, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/validate", bytes.NewReader(make([]byte, maxBody+1))), http.StatusRequestEntityTooLarge},
 		{"no signature", &fakeIntune{}, noSig, http.StatusUnauthorized},
 		{"GET", &fakeIntune{}, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/validate", nil), http.StatusMethodNotAllowed},
-		{"invalid JSON", &fakeIntune{}, sign("/validate", []byte("{")), http.StatusBadRequest},
+		{"invalid JSON", &fakeIntune{}, signRaw(validateSecret, "/validate", []byte("{")), http.StatusBadRequest},
 		{"body read error", &fakeIntune{}, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/validate", failingReader{}), http.StatusBadRequest},
-		{"missing CSR", &fakeIntune{}, signed("/validate", map[string]any{}), http.StatusBadRequest},
-		{"validate upstream error", &fakeIntune{validateErr: upstream}, signed("/validate", csr), http.StatusBadGateway},
-		{"invalid certificate", &fakeIntune{}, signed("/notify", map[string]any{"x509Certificate": map[string]any{"raw": []byte("x")}}), http.StatusBadRequest},
-		{"notify upstream error", &fakeIntune{notifyErr: upstream}, signed("/notify", csr), http.StatusBadGateway},
+		{"missing CSR", &fakeIntune{}, signed("/validate", map[string]any{"scepTransactionID": "txn"}), http.StatusBadRequest},
+		{"validate upstream error", &fakeIntune{validateErr: upstream}, signed("/validate", csr()), http.StatusBadGateway},
+		{"invalid certificate", &fakeIntune{}, signed("/notify", map[string]any{"x509Certificate": map[string]any{"raw": []byte("x")}, "scepTransactionID": "txn"}), http.StatusBadRequest},
+		{"notify upstream error", &fakeIntune{notifyErr: upstream}, signed("/notify", csr()), http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := do(New(tc.fake, testSecret, testSecret, nil), tc.req)
+			rec := do(newHandler(t, tc.fake), tc.req)
 			if rec.Code != tc.code {
 				t.Fatalf("code = %d, want %d", rec.Code, tc.code)
 			}
@@ -425,7 +483,7 @@ func TestNotifyLogsOutcome(t *testing.T) {
 			if tc.cert != nil {
 				body["x509Certificate"] = tc.cert
 			}
-			rec := do(New(&fakeIntune{}, testSecret, testSecret, slog.New(slog.NewJSONHandler(&buf, nil))), signed("/notify", body))
+			rec := do(newHandlerWith(t, &fakeIntune{}, Options{Log: slog.New(slog.NewJSONHandler(&buf, nil))}), signed("/notify", body))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("code = %d body %q", rec.Code, rec.Body.String())
 			}
@@ -433,5 +491,195 @@ func TestNotifyLogsOutcome(t *testing.T) {
 				t.Errorf("log lacks %s:\n%s", tc.want, buf.String())
 			}
 		})
+	}
+}
+
+// An empty secret leaves its endpoint unauthenticated, so New refuses it unless
+// the operator opted in with AllowUnsigned.
+func TestNewRefusesEmptySecrets(t *testing.T) {
+	for name, opts := range map[string]Options{
+		"empty validate": {ValidateSecret: nil, NotifySecret: notifySecret},
+		"empty notify":   {ValidateSecret: validateSecret, NotifySecret: []byte{}},
+	} {
+		if _, err := New(&fakeIntune{}, opts); err == nil {
+			t.Errorf("%s: New accepted an empty secret", name)
+		}
+		opts.AllowUnsigned = true
+		if _, err := New(&fakeIntune{}, opts); err != nil {
+			t.Errorf("%s with AllowUnsigned: %v", name, err)
+		}
+	}
+}
+
+// An empty key must never verify, even if a caller bypassed New, unless the
+// empty key was explicitly allowed.
+func TestVerifySignatureEmptySecret(t *testing.T) {
+	body := []byte(`{}`)
+	mac := hmac.New(sha256.New, nil)
+	mac.Write(body)
+	sig := hex.EncodeToString(mac.Sum(nil))
+	if verifySignature(nil, body, sig, false) {
+		t.Fatal("signature with an empty key verified")
+	}
+	if !verifySignature(nil, body, sig, true) {
+		t.Fatal("empty-key signature refused although allowed")
+	}
+}
+
+// Under AllowUnsigned, an endpoint with an empty secret accepts step-ca's
+// empty-key signature, while the endpoint that has a secret still requires it.
+func TestAllowUnsignedEndpoint(t *testing.T) {
+	fi := &fakeIntune{}
+	h := newHandlerWith(t, fi, Options{ValidateSecret: validateSecret, NotifySecret: nil, AllowUnsigned: true})
+	if rec := do(h, signedWith(nil, "/notify", map[string]any{"scepTransactionID": "txn"})); rec.Code != http.StatusOK {
+		t.Fatalf("unsigned /notify: code = %d, want 200", rec.Code)
+	}
+	rec := do(h, signedWith(nil, "/validate", map[string]any{
+		"x509CertificateRequest": map[string]any{"raw": testCSR}, "scepTransactionID": "txn",
+	}))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("empty-key /validate with a secret configured: code = %d, want 401", rec.Code)
+	}
+	if got := strings.Join(fi.calls, ","); got != "failure" {
+		t.Errorf("calls = %s, want failure", got)
+	}
+}
+
+// A signature must be a full HMAC-SHA256: a truncated one never verifies.
+func TestTruncatedSignatureRejected(t *testing.T) {
+	req := signed("/validate", map[string]any{"x509CertificateRequest": map[string]any{"raw": testCSR}, "scepTransactionID": "x"})
+	req.Header.Set("X-Smallstep-Signature", req.Header.Get("X-Smallstep-Signature")[:32])
+	if rec := do(newHandler(t, &fakeIntune{}), req); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("code = %d, want 401", rec.Code)
+	}
+}
+
+func TestStaleOrMissingTimestampRejected(t *testing.T) {
+	for name, ts := range map[string]any{
+		"too old":    testNow.Add(-DefaultMaxRequestAge - time.Second),
+		"in future":  testNow.Add(DefaultMaxRequestAge + time.Second),
+		"missing":    nil,
+		"zero value": time.Time{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fi := &fakeIntune{}
+			rec := do(newHandler(t, fi), signed("/validate", map[string]any{
+				"timestamp":              ts,
+				"x509CertificateRequest": map[string]any{"raw": testCSR},
+				"scepTransactionID":      "txn",
+			}))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("code = %d, want 401", rec.Code)
+			}
+			if len(fi.calls) != 0 {
+				t.Errorf("intune called: %v", fi.calls)
+			}
+		})
+	}
+}
+
+func TestTimestampWindowBoundaries(t *testing.T) {
+	for name, tc := range map[string]struct {
+		maxAge time.Duration
+		ts     time.Time
+		want   int
+	}{
+		"default, just inside past":   {0, testNow.Add(-DefaultMaxRequestAge + time.Second), http.StatusOK},
+		"default, just inside future": {0, testNow.Add(DefaultMaxRequestAge - time.Second), http.StatusOK},
+		"default, exactly at limit":   {0, testNow.Add(-DefaultMaxRequestAge), http.StatusOK},
+		"custom, outside":             {time.Minute, testNow.Add(-time.Minute - time.Second), http.StatusUnauthorized},
+		"custom, inside":              {time.Minute, testNow.Add(-time.Minute + time.Second), http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHandlerWith(t, &fakeIntune{}, Options{MaxRequestAge: tc.maxAge})
+			rec := do(h, signed("/validate", map[string]any{
+				"timestamp":              tc.ts,
+				"x509CertificateRequest": map[string]any{"raw": testCSR},
+				"scepTransactionID":      "txn",
+			}))
+			if rec.Code != tc.want {
+				t.Fatalf("code = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestMethodAndPathRestricted(t *testing.T) {
+	h := newHandler(t, &fakeIntune{})
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/validate", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/healthz", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/validate/", http.StatusNotFound},
+		{http.MethodGet, "/healthz", http.StatusOK},
+	} {
+		rec := do(h, httptest.NewRequestWithContext(context.Background(), tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s %s: missing Cache-Control: no-store or X-Content-Type-Options: nosniff", tc.method, tc.path)
+		}
+	}
+}
+
+func TestOversizedBodyRejected(t *testing.T) {
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/validate",
+		bytes.NewReader(make([]byte, maxBody+1)))
+	rec := do(newHandler(t, &fakeIntune{}), req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("code = %d, want 413", rec.Code)
+	}
+}
+
+// Both endpoints require a transaction ID: Intune can't match a notification
+// without one.
+func TestNotifyRequiresTransactionID(t *testing.T) {
+	for name, body := range map[string]map[string]any{
+		"success": {"x509Certificate": map[string]any{"raw": testCertDER(t)}},
+		"failure": {"scepErrorCode": 2},
+	} {
+		fi := &fakeIntune{}
+		rec := do(newHandler(t, fi), signed("/notify", body))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "scepTransactionID") {
+			t.Errorf("%s: code = %d body %q, want 400 naming scepTransactionID", name, rec.Code, rec.Body.String())
+		}
+		if len(fi.calls) != 0 {
+			t.Errorf("%s: intune called: %v", name, fi.calls)
+		}
+	}
+}
+
+func TestValidateRequiresParseableCSRAndTransactionID(t *testing.T) {
+	for name, body := range map[string]map[string]any{
+		"garbage csr":    {"x509CertificateRequest": map[string]any{"raw": []byte("csr")}, "scepTransactionID": "t"},
+		"no transaction": {"x509CertificateRequest": map[string]any{"raw": testCSR}},
+	} {
+		fi := &fakeIntune{}
+		rec := do(newHandler(t, fi), signed("/validate", body))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: code = %d, want 400", name, rec.Code)
+		}
+		if len(fi.calls) != 0 {
+			t.Errorf("%s: intune called: %v", name, fi.calls)
+		}
+	}
+}
+
+// step-ca reports every SCEP failure with error code 0, which is S_OK, a success
+// code, in the HRESULT convention: Intune is sent E_FAIL instead.
+func TestNotifyFailureWithoutErrorCodeIsEFail(t *testing.T) {
+	fi := &fakeIntune{}
+	rec := do(newHandler(t, fi), signed("/notify", map[string]any{
+		"scepTransactionID":    "txn-14",
+		"scepErrorDescription": "signing failed",
+	}))
+	if rec.Code != http.StatusOK || strings.Join(fi.calls, ",") != "failure" {
+		t.Fatalf("code = %d calls = %v, want 200 and a failure notification", rec.Code, fi.calls)
+	}
+	if fi.lastHResult != hResultFail {
+		t.Errorf("hResult = %d, want E_FAIL (%d)", fi.lastHResult, hResultFail)
 	}
 }

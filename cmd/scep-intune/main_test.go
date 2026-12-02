@@ -27,7 +27,9 @@ func clearEnv(t *testing.T) {
 		"INTUNE_CLIENT_SECRET", "INTUNE_TENANT_ID", "INTUNE_CLIENT_ID",
 		"SCEP_VALIDATE_SECRET", "SCEP_NOTIFY_SECRET",
 		"INTUNE_AUTHORITY_HOST", "INTUNE_GRAPH_URL", "INTUNE_RESOURCE_URL", "INTUNE_APP_ID",
-		"AZURE_AUTHORITY_HOST", "SCEP_ALLOW_UNSIGNED",
+		"AZURE_AUTHORITY_HOST", "SCEP_ALLOW_UNSIGNED", "INTUNE_AUTH",
+		"INTUNE_CLIENT_SECRET_FILE", "INTUNE_FEDERATED_TOKEN_FILE", "SCEP_VALIDATE_SECRET_FILE", "SCEP_NOTIFY_SECRET_FILE",
+		"AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_FEDERATED_TOKEN_FILE",
 	} {
 		t.Setenv(k, "")
 	}
@@ -117,8 +119,8 @@ func TestRunConfigErrors(t *testing.T) {
 		want string
 	}{
 		{name: "missing file", cfg: filepath.Join(t.TempDir(), "nope.yaml"), want: `"msg":"config"`},
-		{name: "bad validate secret", cfg: cfg, env: map[string]string{"SCEP_VALIDATE_SECRET": "not base64!"}, want: "validate_secret must be base64"},
-		{name: "bad notify secret", cfg: cfg, env: map[string]string{"SCEP_NOTIFY_SECRET": "not base64!"}, want: "notify_secret must be base64"},
+		{name: "bad validate secret", cfg: cfg, env: map[string]string{"SCEP_VALIDATE_SECRET": "not base64!"}, want: "webhook.validate_secret (env SCEP_VALIDATE_SECRET) must be base64"},
+		{name: "bad notify secret", cfg: cfg, env: map[string]string{"SCEP_NOTIFY_SECRET": "not base64!"}, want: "webhook.notify_secret (env SCEP_NOTIFY_SECRET) must be base64"},
 		{name: "bad tenant", cfg: cfg, env: map[string]string{"INTUNE_TENANT_ID": "not a tenant!"}, want: "entra credential"},
 		{name: "logging setup", cfg: badLevel, want: "logging setup"},
 	} {
@@ -164,9 +166,16 @@ func startBridge(ctx context.Context, t *testing.T, cfg, logPath string) (string
 	return "", nil
 }
 
-// post sends body to the bridge, signed with key, and returns the status.
+// post sends body, a JSON object, to the bridge with a current step-ca
+// timestamp added, signed with key, and returns the status.
 func post(t *testing.T, addr, path, key, body string) int {
 	t.Helper()
+	ts := fmt.Sprintf(`"timestamp":%q`, time.Now().UTC().Format(time.RFC3339Nano))
+	if body == "{}" {
+		body = "{" + ts + "}"
+	} else {
+		body = "{" + ts + "," + body[1:]
+	}
 	mac := hmac.New(sha256.New, []byte(key))
 	mac.Write([]byte(body))
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+path, strings.NewReader(body))
@@ -205,10 +214,10 @@ func TestRunServesAndShutsDown(t *testing.T) {
 		t.Fatalf("/healthz: status %d", resp.StatusCode)
 	}
 
-	// The bodies fail validation before Intune is called (no CSR; a
-	// certificate that doesn't parse), so a 400 proves the signature passed
-	// without any request leaving the test.
-	const noCSR, badCert = `{}`, `{"x509Certificate":{"raw":"AAAA"}}`
+	// The bodies fail validation before Intune is called (no transaction ID; a
+	// certificate that doesn't parse), so a 400 proves the signature and the
+	// timestamp passed without any request leaving the test.
+	const noCSR, badCert = `{}`, `{"scepTransactionID":"txn","x509Certificate":{"raw":"AAAA"}}`
 	for _, tc := range []struct {
 		path, key, body string
 		want            int
@@ -236,7 +245,7 @@ func TestRunServesAndShutsDown(t *testing.T) {
 	log := readFile(t, logPath)
 	for _, want := range []string{
 		"AZURE_AUTHORITY_HOST is ignored",
-		"the Entra client secret is sent to a host that is not a Microsoft authority",
+		"the Entra credential is sent to a host that is not a Microsoft authority",
 		"invalid webhook signature",
 		"shutdown complete",
 	} {
@@ -294,7 +303,7 @@ func TestRunAllowUnsignedWarns(t *testing.T) {
 	defer cancel()
 	addr, done := startBridge(ctx, t, cfg, logPath)
 	// /notify accepts an empty-key signature; /validate still needs its secret.
-	const badCert = `{"x509Certificate":{"raw":"AAAA"}}`
+	const badCert = `{"scepTransactionID":"txn","x509Certificate":{"raw":"AAAA"}}`
 	if got := post(t, addr, "/notify", "", badCert); got != http.StatusBadRequest {
 		t.Errorf("/notify with an empty-key signature: status %d, want 400 (signature accepted)", got)
 	}
@@ -326,7 +335,7 @@ func TestRunTLSMissingCertificate(t *testing.T) {
 	if code := run(t.Context(), []string{"-config", cfg}, io.Discard, io.Discard); code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
-	if log := readFile(t, logPath); !strings.Contains(log, `"tls":true`) || !strings.Contains(log, "server failed to start") {
+	if log := readFile(t, logPath); !strings.Contains(log, `"msg":"tls"`) || !strings.Contains(log, "missing.crt") {
 		t.Errorf("log lacks the TLS start failure:\n%s", log)
 	}
 }

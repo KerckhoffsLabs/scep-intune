@@ -2,6 +2,9 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,8 +14,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
+
+	"github.com/KerckhoffsLabs/scep-intune/internal/webhook"
 )
 
 // Logging configures where and how the server emits logs.
@@ -31,6 +37,19 @@ type TLS struct {
 	Enabled bool   `yaml:"enabled"`
 	Cert    string `yaml:"cert"`
 	Key     string `yaml:"key"`
+	// ClientCA is a PEM bundle of the CA(s) that issue step-ca's own TLS
+	// certificate (normally the step-ca root). When set, every connection must
+	// present a client certificate chaining to it (mutual TLS). step-ca sends
+	// its TLS certificate to webhook servers unless the webhook was created
+	// with --disable-tls-client-auth.
+	ClientCA string `yaml:"client_ca"`
+	// ClientDNSNames, when set, additionally requires the client certificate
+	// to carry at least one of these DNS SANs (step-ca's "dnsNames").
+	ClientDNSNames []string `yaml:"client_dns_names"`
+	// MinVersion is "1.3" (default) or "1.2". step-ca is a Go client and
+	// always negotiates TLS 1.3; lower it only for a TLS-terminating proxy
+	// that cannot.
+	MinVersion string `yaml:"min_version"`
 }
 
 // Server configures the HTTP(S) listener.
@@ -39,42 +58,71 @@ type Server struct {
 	TLS    TLS    `yaml:"tls"`
 }
 
+// Webhook holds the secrets used to verify step-ca's signed webhook requests
+// (X-Smallstep-Signature). step-ca generates a distinct secret per webhook,
+// so the SCEPCHALLENGE (/validate) and NOTIFYING (/notify) endpoints each
+// have their own.
+type Webhook struct {
+	// base64 HMAC-SHA256 keys. Prefer the *_file variants or the env vars
+	// SCEP_VALIDATE_SECRET(_FILE) / SCEP_NOTIFY_SECRET(_FILE).
+	ValidateSecret     string `yaml:"validate_secret"`
+	ValidateSecretFile string `yaml:"validate_secret_file"`
+	NotifySecret       string `yaml:"notify_secret"`
+	NotifySecretFile   string `yaml:"notify_secret_file"`
+	// MaxRequestAge bounds how far step-ca's signed request timestamp may be
+	// from the bridge's clock, in either direction, limiting the replay window
+	// of a captured request. Default 5m.
+	MaxRequestAge time.Duration `yaml:"max_request_age"`
+	// AllowUnsigned lets a secret be empty. step-ca then signs with an
+	// empty key, which anyone can reproduce, so that endpoint is not
+	// authenticated at all. It exists for ca.json-managed provisioners,
+	// which cannot store a webhook secret, on a trusted network only.
+	// Env SCEP_ALLOW_UNSIGNED.
+	AllowUnsigned bool `yaml:"allow_unsigned"`
+
+	validateKey, notifyKey []byte
+}
+
+// Intune authentication methods (intune.auth).
+const (
+	// AuthClientSecret authenticates with an Entra app client secret.
+	AuthClientSecret = "client_secret"
+	// AuthWorkloadIdentity exchanges a Kubernetes service account token (or
+	// any OIDC token in a file) for an Entra token via a federated identity
+	// credential: no long-lived secret is stored.
+	AuthWorkloadIdentity = "workload_identity"
+)
+
+// Intune configures the Entra identity and the Microsoft endpoints.
+type Intune struct {
+	// Auth is "client_secret" (default) or "workload_identity".
+	Auth string `yaml:"auth"`
+
+	TenantID         string `yaml:"tenant_id"`
+	ClientID         string `yaml:"client_id"`
+	ClientSecret     string `yaml:"client_secret"`
+	ClientSecretFile string `yaml:"client_secret_file"`
+	// FederatedTokenFile is the projected service account token used with
+	// auth: workload_identity. Defaults to AZURE_FEDERATED_TOKEN_FILE, which
+	// the Azure workload identity webhook sets.
+	FederatedTokenFile string `yaml:"federated_token_file"`
+	CallerInfo         string `yaml:"caller_info"`
+
+	// Microsoft endpoints, mirroring the values Microsoft's reference SCEP
+	// validation library makes configurable. The defaults target the
+	// commercial cloud; override them for another Microsoft cloud or a mock.
+	AuthorityHost string `yaml:"authority_host"` // Entra sign-in host
+	GraphURL      string `yaml:"graph_url"`      // Graph base URL and scope base
+	ResourceURL   string `yaml:"resource_url"`   // Intune token scope base
+	AppID         string `yaml:"app_id"`         // Intune service principal app ID
+}
+
 // Config is the bridge configuration, loaded from YAML with env overrides.
 type Config struct {
-	Server Server `yaml:"server"`
-
-	// Webhook holds the secrets used to verify step-ca's signed webhook requests
-	// (X-Smallstep-Signature). step-ca generates a distinct secret per webhook,
-	// so the SCEPCHALLENGE (/validate) and NOTIFYING (/notify) endpoints each
-	// have their own.
-	Webhook struct {
-		// base64 HMAC-SHA256 keys; prefer env SCEP_VALIDATE_SECRET / SCEP_NOTIFY_SECRET.
-		ValidateSecret string `yaml:"validate_secret"`
-		NotifySecret   string `yaml:"notify_secret"`
-		// AllowUnsigned lets a secret be empty. step-ca then signs with an
-		// empty key, which anyone can reproduce, so that endpoint is not
-		// authenticated at all. It exists for ca.json-managed provisioners,
-		// which cannot store a webhook secret, on a trusted network only.
-		// Env SCEP_ALLOW_UNSIGNED.
-		AllowUnsigned bool `yaml:"allow_unsigned"`
-	} `yaml:"webhook"`
-
+	Server  Server  `yaml:"server"`
+	Webhook Webhook `yaml:"webhook"`
 	Logging Logging `yaml:"logging"`
-
-	Intune struct {
-		TenantID     string `yaml:"tenant_id"`
-		ClientID     string `yaml:"client_id"`
-		ClientSecret string `yaml:"client_secret"`
-		CallerInfo   string `yaml:"caller_info"`
-
-		// Microsoft endpoints, mirroring the values Microsoft's reference SCEP
-		// validation library makes configurable. The defaults target the
-		// commercial cloud; override them for another Microsoft cloud or a mock.
-		AuthorityHost string `yaml:"authority_host"` // Entra sign-in host
-		GraphURL      string `yaml:"graph_url"`      // Graph base URL and scope base
-		ResourceURL   string `yaml:"resource_url"`   // Intune token scope base
-		AppID         string `yaml:"app_id"`         // Intune service principal app ID
-	} `yaml:"intune"`
+	Intune  Intune  `yaml:"intune"`
 }
 
 // Default Microsoft endpoints (commercial cloud).
@@ -85,20 +133,40 @@ const (
 	DefaultAppID         = "0000000a-0000-0000-c000-000000000000"
 )
 
+// Config keys of the webhook secrets, as errors name them.
+const (
+	keyValidateSecret = "webhook.validate_secret"
+	keyNotifySecret   = "webhook.notify_secret" //nolint:gosec // G101: a config key name, not a credential
+)
+
+// DefaultMaxRequestAge is the default webhook.max_request_age.
+const DefaultMaxRequestAge = webhook.DefaultMaxRequestAge
+
+// maxSecretFileBytes caps a secret file read: secrets are a few hundred bytes.
+const maxSecretFileBytes = 64 << 10
+
 // Load reads and validates a YAML config file, applying defaults and env
-// overrides for secrets (INTUNE_CLIENT_SECRET, SCEP_VALIDATE_SECRET,
-// SCEP_NOTIFY_SECRET).
+// overrides. Unknown keys are an error, so a misspelt setting (for example a
+// secret's key) cannot be silently ignored.
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path) //nolint:gosec // G304: the path is the operator's own -config flag
 	if err != nil {
 		return nil, err
 	}
 	cfg := &Config{}
-	if err := yaml.Unmarshal(b, cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	if err := noFurtherDocuments(dec); err != nil {
+		return nil, fmt.Errorf("config: %s must hold exactly one YAML document (remove any later \"---\" section)", path)
+	}
+	if err := cfg.applyEnv(); err != nil {
 		return nil, err
 	}
 	cfg.applyDefaults()
-	if err := cfg.applyEnv(); err != nil {
+	if err := cfg.resolveSecretFiles(); err != nil {
 		return nil, err
 	}
 	cfg.normaliseEndpoints()
@@ -108,33 +176,70 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// noFurtherDocuments reports an error if dec holds another document with any
+// content: it would be silently ignored. Empty documents (a bare trailing
+// "---", as templating often leaves) hold nothing and are allowed; an explicit
+// "null" or "~" is content.
+func noFurtherDocuments(dec *yaml.Decoder) error {
+	for {
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(doc.Content) != 1 || doc.Content[0].Tag != "!!null" || doc.Content[0].Value != "" {
+			return errors.New("config: more than one YAML document")
+		}
+	}
+}
+
 func (c *Config) applyDefaults() {
-	if c.Server.Listen == "" {
-		c.Server.Listen = ":8080"
+	for _, d := range []struct {
+		dst *string
+		val string
+	}{
+		{&c.Server.Listen, ":8080"},
+		{&c.Server.TLS.MinVersion, "1.3"},
+		{&c.Intune.CallerInfo, "step-ca-scep"},
+		{&c.Intune.Auth, AuthClientSecret},
+		{&c.Intune.AuthorityHost, DefaultAuthorityHost},
+		{&c.Intune.GraphURL, DefaultGraphURL},
+		{&c.Intune.ResourceURL, DefaultResourceURL},
+		{&c.Intune.AppID, DefaultAppID},
+		{&c.Logging.Output, "stdout"},
+		{&c.Logging.Format, "json"},
+		{&c.Logging.Level, "info"},
+	} {
+		if *d.dst == "" {
+			*d.dst = d.val
+		}
 	}
-	if c.Intune.CallerInfo == "" {
-		c.Intune.CallerInfo = "step-ca-scep"
+	if c.Webhook.MaxRequestAge == 0 {
+		c.Webhook.MaxRequestAge = DefaultMaxRequestAge
 	}
-	if c.Logging.Output == "" {
-		c.Logging.Output = "stdout"
+	if c.Intune.Auth == AuthWorkloadIdentity {
+		c.applyWorkloadIdentityEnv()
 	}
-	if c.Logging.Format == "" {
-		c.Logging.Format = "json"
-	}
-	if c.Logging.Level == "" {
-		c.Logging.Level = "info"
-	}
-	if c.Intune.AuthorityHost == "" {
-		c.Intune.AuthorityHost = DefaultAuthorityHost
-	}
-	if c.Intune.GraphURL == "" {
-		c.Intune.GraphURL = DefaultGraphURL
-	}
-	if c.Intune.ResourceURL == "" {
-		c.Intune.ResourceURL = DefaultResourceURL
-	}
-	if c.Intune.AppID == "" {
-		c.Intune.AppID = DefaultAppID
+}
+
+// applyWorkloadIdentityEnv fills the workload identity settings the bridge's
+// own config leaves unset from the variables the Azure workload identity
+// webhook injects into the pod.
+func (c *Config) applyWorkloadIdentityEnv() {
+	for _, d := range []struct {
+		dst *string
+		env string
+	}{
+		{&c.Intune.TenantID, "AZURE_TENANT_ID"},
+		{&c.Intune.ClientID, "AZURE_CLIENT_ID"},
+		{&c.Intune.FederatedTokenFile, "AZURE_FEDERATED_TOKEN_FILE"},
+	} {
+		if *d.dst == "" {
+			*d.dst = os.Getenv(d.env)
+		}
 	}
 }
 
@@ -154,6 +259,33 @@ func (c *Config) normaliseEndpoints() {
 	}
 }
 
+// envOverrides maps each environment variable to the field it overrides. A
+// variable overrides the file only when it is non-empty.
+func (c *Config) envOverrides() []struct {
+	env string
+	dst *string
+} {
+	return []struct {
+		env string
+		dst *string
+	}{
+		{"INTUNE_AUTH", &c.Intune.Auth},
+		{"INTUNE_TENANT_ID", &c.Intune.TenantID},
+		{"INTUNE_CLIENT_ID", &c.Intune.ClientID},
+		{"INTUNE_CLIENT_SECRET", &c.Intune.ClientSecret},
+		{"INTUNE_CLIENT_SECRET_FILE", &c.Intune.ClientSecretFile},
+		{"INTUNE_FEDERATED_TOKEN_FILE", &c.Intune.FederatedTokenFile},
+		{"SCEP_VALIDATE_SECRET", &c.Webhook.ValidateSecret},
+		{"SCEP_VALIDATE_SECRET_FILE", &c.Webhook.ValidateSecretFile},
+		{"SCEP_NOTIFY_SECRET", &c.Webhook.NotifySecret},
+		{"SCEP_NOTIFY_SECRET_FILE", &c.Webhook.NotifySecretFile},
+		{"INTUNE_AUTHORITY_HOST", &c.Intune.AuthorityHost},
+		{"INTUNE_GRAPH_URL", &c.Intune.GraphURL},
+		{"INTUNE_RESOURCE_URL", &c.Intune.ResourceURL},
+		{"INTUNE_APP_ID", &c.Intune.AppID},
+	}
+}
+
 func (c *Config) applyEnv() error {
 	if v := os.Getenv("SCEP_ALLOW_UNSIGNED"); v != "" {
 		allow, err := strconv.ParseBool(v)
@@ -162,38 +294,72 @@ func (c *Config) applyEnv() error {
 		}
 		c.Webhook.AllowUnsigned = allow
 	}
-	if v := os.Getenv("INTUNE_CLIENT_SECRET"); v != "" {
-		c.Intune.ClientSecret = v
-	}
-	if v := os.Getenv("INTUNE_TENANT_ID"); v != "" {
-		c.Intune.TenantID = v
-	}
-	if v := os.Getenv("INTUNE_CLIENT_ID"); v != "" {
-		c.Intune.ClientID = v
-	}
-	if v := os.Getenv("SCEP_VALIDATE_SECRET"); v != "" {
-		c.Webhook.ValidateSecret = v
-	}
-	if v := os.Getenv("SCEP_NOTIFY_SECRET"); v != "" {
-		c.Webhook.NotifySecret = v
-	}
-	if v := os.Getenv("INTUNE_AUTHORITY_HOST"); v != "" {
-		c.Intune.AuthorityHost = v
-	}
-	if v := os.Getenv("INTUNE_GRAPH_URL"); v != "" {
-		c.Intune.GraphURL = v
-	}
-	if v := os.Getenv("INTUNE_RESOURCE_URL"); v != "" {
-		c.Intune.ResourceURL = v
-	}
-	if v := os.Getenv("INTUNE_APP_ID"); v != "" {
-		c.Intune.AppID = v
+	for _, o := range c.envOverrides() {
+		if v := os.Getenv(o.env); v != "" {
+			*o.dst = v
+		}
 	}
 	return nil
 }
 
-// Validate returns an error listing every missing required field.
+// resolveSecretFiles reads each secret given as a file (for example a mounted
+// Kubernetes Secret or a Secrets Store CSI volume). A secret set both inline
+// and as a file is ambiguous and refused. Surrounding whitespace, such as the
+// trailing newline most tools write, is trimmed.
+func (c *Config) resolveSecretFiles() error {
+	for _, s := range []struct {
+		key        string
+		value      *string
+		file       string
+		envs, envf string
+	}{
+		{keyValidateSecret, &c.Webhook.ValidateSecret, c.Webhook.ValidateSecretFile, "SCEP_VALIDATE_SECRET", "SCEP_VALIDATE_SECRET_FILE"},
+		{keyNotifySecret, &c.Webhook.NotifySecret, c.Webhook.NotifySecretFile, "SCEP_NOTIFY_SECRET", "SCEP_NOTIFY_SECRET_FILE"},
+		{"intune.client_secret", &c.Intune.ClientSecret, c.Intune.ClientSecretFile, "INTUNE_CLIENT_SECRET", "INTUNE_CLIENT_SECRET_FILE"},
+	} {
+		if s.file == "" {
+			continue
+		}
+		if *s.value != "" {
+			return fmt.Errorf("config: %s is set both inline (%s or env %s) and as a file (%s_file or env %s); set one",
+				s.key, s.key, s.envs, s.key, s.envf)
+		}
+		v, err := readSecretFile(s.file)
+		if err != nil {
+			return fmt.Errorf("config: %s_file: %w", s.key, err)
+		}
+		*s.value = v
+	}
+	return nil
+}
+
+func readSecretFile(path string) (string, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: operator-supplied secret path
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxSecretFileBytes {
+		return "", fmt.Errorf("%s is larger than %d bytes", path, maxSecretFileBytes)
+	}
+	v := strings.TrimSpace(string(b))
+	if v == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	return v, nil
+}
+
+// Validate returns an error describing the first class of problem found:
+// missing required fields (all listed), then invalid values.
 func (c *Config) Validate() error {
+	if c.Intune.Auth != AuthClientSecret && c.Intune.Auth != AuthWorkloadIdentity {
+		return fmt.Errorf("config: intune.auth (env INTUNE_AUTH) must be %q or %q: %q",
+			AuthClientSecret, AuthWorkloadIdentity, c.Intune.Auth)
+	}
 	if missing := c.missingFields(); len(missing) > 0 {
 		err := fmt.Errorf("config: missing required fields: %v", missing)
 		if slices.ContainsFunc(missing, func(f string) bool { return strings.HasPrefix(f, "webhook.") }) {
@@ -202,6 +368,53 @@ func (c *Config) Validate() error {
 		}
 		return err
 	}
+
+	for _, check := range []func() error{c.validateAuth, c.validateTLS, c.validateWebhook, c.validateEndpoints} {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateAuth refuses a credential that the chosen intune.auth would ignore.
+func (c *Config) validateAuth() error {
+	if c.Intune.Auth == AuthWorkloadIdentity && c.Intune.ClientSecret != "" {
+		return errors.New("config: intune.client_secret must be empty with intune.auth: workload_identity " +
+			"(remove it, and INTUNE_CLIENT_SECRET, from the deployment)")
+	}
+	if c.Intune.Auth == AuthClientSecret && c.Intune.FederatedTokenFile != "" {
+		return errors.New("config: intune.federated_token_file is set but intune.auth is client_secret; " +
+			"set intune.auth: workload_identity to use it")
+	}
+	return nil
+}
+
+func (c *Config) validateTLS() error {
+	t := c.Server.TLS
+	if !t.Enabled && (t.ClientCA != "" || len(t.ClientDNSNames) > 0) {
+		return errors.New("config: server.tls.client_ca and client_dns_names require server.tls.enabled")
+	}
+	if len(t.ClientDNSNames) > 0 && t.ClientCA == "" {
+		return errors.New("config: server.tls.client_dns_names requires server.tls.client_ca")
+	}
+	if t.MinVersion != "1.2" && t.MinVersion != "1.3" {
+		return fmt.Errorf("config: server.tls.min_version must be \"1.2\" or \"1.3\": %q", t.MinVersion)
+	}
+	return nil
+}
+
+func (c *Config) validateWebhook() error {
+	if err := c.decodeWebhookKeys(); err != nil {
+		return err
+	}
+	if c.Webhook.MaxRequestAge < 30*time.Second || c.Webhook.MaxRequestAge > time.Hour {
+		return fmt.Errorf("config: webhook.max_request_age must be between 30s and 1h: %s", c.Webhook.MaxRequestAge)
+	}
+	return nil
+}
+
+func (c *Config) validateEndpoints() error {
 	for _, e := range []struct{ key, env, val string }{
 		{"intune.authority_host", "INTUNE_AUTHORITY_HOST", c.Intune.AuthorityHost},
 		{"intune.graph_url", "INTUNE_GRAPH_URL", c.Intune.GraphURL},
@@ -233,11 +446,12 @@ func (c *Config) missingFields() []string {
 	}{
 		{"intune.tenant_id", c.Intune.TenantID, true},
 		{"intune.client_id", c.Intune.ClientID, true},
-		{"intune.client_secret", c.Intune.ClientSecret, true},
+		{"intune.client_secret", c.Intune.ClientSecret, c.Intune.Auth == AuthClientSecret},
+		{"intune.federated_token_file", c.Intune.FederatedTokenFile, c.Intune.Auth == AuthWorkloadIdentity},
 		{"server.tls.cert", c.Server.TLS.Cert, c.Server.TLS.Enabled},
 		{"server.tls.key", c.Server.TLS.Key, c.Server.TLS.Enabled},
-		{"webhook.validate_secret", c.Webhook.ValidateSecret, secretsRequired},
-		{"webhook.notify_secret", c.Webhook.NotifySecret, secretsRequired},
+		{keyValidateSecret, c.Webhook.ValidateSecret, secretsRequired},
+		{keyNotifySecret, c.Webhook.NotifySecret, secretsRequired},
 	} {
 		if f.required && f.val == "" {
 			missing = append(missing, f.name)
@@ -245,6 +459,31 @@ func (c *Config) missingFields() []string {
 	}
 	slices.Sort(missing)
 	return missing
+}
+
+// decodeWebhookKeys decodes both webhook secrets; startup fails on one that is
+// not base64. Whether a secret may be empty is decided by missingFields
+// (webhook.allow_unsigned).
+func (c *Config) decodeWebhookKeys() error {
+	keys := make([][]byte, 2)
+	for i, s := range []struct{ key, env, val string }{
+		{keyValidateSecret, "SCEP_VALIDATE_SECRET", c.Webhook.ValidateSecret},
+		{keyNotifySecret, "SCEP_NOTIFY_SECRET", c.Webhook.NotifySecret},
+	} {
+		k, err := base64.StdEncoding.DecodeString(s.val)
+		if err != nil {
+			return fmt.Errorf("config: %s (env %s) must be base64, as printed by `step ca provisioner webhook add`", s.key, s.env)
+		}
+		keys[i] = k
+	}
+	c.Webhook.validateKey, c.Webhook.notifyKey = keys[0], keys[1]
+	return nil
+}
+
+// WebhookKeys returns the decoded HMAC keys for /validate and /notify. They
+// are set by a successful Validate (and so Load).
+func (c *Config) WebhookKeys() (validate, notify []byte) {
+	return c.Webhook.validateKey, c.Webhook.notifyKey
 }
 
 var guidPattern = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
