@@ -20,12 +20,15 @@ scepclient ──HTTP──▶ step-ca (SCEP provisioner "intune")
 
 Cases:
 
-| Challenge | Expected |
+| Case | Expected |
 | --- | --- |
+| Empty (without `webhook.allow_unsigned`) or non-base64 webhook secret | The bridge refuses to start with a config error |
+| `POST /validate` without a client certificate | `403`: the bridge runs with mutual TLS (`client_ca` = the CA root, `client_dns_names: [localhost]`) and only step-ca's certificate is accepted |
 | `ok-…` | Certificate issued and chains to the root; the mock recorded the validation and a success notification with the certificate's thumbprint |
 | `reject-…` | Enrollment refused; no success notification |
 | `error-…` | Enrollment fails; the bridge logged Intune's HTTP 503 |
 | `ok-…` with a wrong `INTUNE_RESOURCE_URL` | Enrollment fails at sign-in: the mock refuses a token for an unknown resource (`invalid_resource`), as Entra does |
+| `ok-…` with `intune.auth: workload_identity` | Certificate issued and reported with no client secret configured: the bridge presents the token file (the `AZURE_*` variables the workload identity webhook injects) and the mock accepts only that exact assertion |
 
 Requirements: Linux amd64, Go (version from `go.mod`), `curl`, `unzip`, `jq`, `openssl`. Ports 8443,
 8444, 9000 and 9080 on 127.0.0.1 must be free. All state goes to `test/e2e/.work/` (git-ignored) and is

@@ -103,6 +103,17 @@ func TestRunUsageErrors(t *testing.T) {
 		"unknown flag":     {args: []string{"-no-such-flag"}, want: 2},
 		"missing required": {args: []string{"-cert", cert}, want: 2},
 		"invalid base-url": {args: []string{"-cert", cert, "-key", key, "-base-url", "http://insecure"}, want: 2},
+		// Each pins one kind of credential and refuses the other, so together
+		// they would refuse every token request.
+		"secret and assertion": {
+			args: []string{"-cert", cert, "-key", key, "-base-url", "https://127.0.0.1:1", "-client-secret", "s", "-client-assertion", "a"},
+			want: 2,
+		},
+		"secret flag and assertion env": {
+			args: []string{"-cert", cert, "-key", key, "-base-url", "https://127.0.0.1:1", "-client-secret", "s"},
+			env:  func(k string) (string, bool) { return "a", k == "MOCK_CLIENT_ASSERTION" },
+			want: 2,
+		},
 		"invalid env": {
 			args: []string{"-cert", cert, "-key", key, "-base-url", "https://127.0.0.1:1"},
 			env:  func(k string) (string, bool) { return "many", k == "MOCK_MAX_RECORDS" },
@@ -114,7 +125,11 @@ func TestRunUsageErrors(t *testing.T) {
 			if env == nil {
 				env = noEnv
 			}
-			if code := run(t.Context(), tc.args, env, io.Discard, io.Discard); code != tc.want {
+			// A usage error returns at once; a bound keeps a regression that
+			// starts serving from hanging the test.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if code := run(ctx, tc.args, env, io.Discard, io.Discard); code != tc.want {
 				t.Fatalf("exit = %d, want %d", code, tc.want)
 			}
 		})

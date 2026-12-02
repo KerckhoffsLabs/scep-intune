@@ -1,20 +1,38 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+// Two distinct 64-byte secrets, as step-ca generates them.
+var (
+	validateB64 = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{'v'}, 64))
+	notifyB64   = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{'n'}, 64))
+)
+
+// setSecrets provides valid webhook secrets through the environment.
+func setSecrets(t *testing.T) {
+	t.Helper()
+	t.Setenv("SCEP_VALIDATE_SECRET", validateB64)
+	t.Setenv("SCEP_NOTIFY_SECRET", notifyB64)
+}
 
 // writeConfig writes body to a temp config file. Loading it needs webhook
 // secrets, so it supplies placeholders through the environment when a test
-// hasn't set its own: tests about the secrets clear them after calling it.
+// hasn't set its own (inline, as a file, or in body): tests about the secrets
+// clear them after calling it.
 func writeConfig(t *testing.T, body string) string {
 	t.Helper()
-	for _, k := range []string{"SCEP_VALIDATE_SECRET", "SCEP_NOTIFY_SECRET"} {
-		if os.Getenv(k) == "" {
+	for k, key := range map[string]string{"SCEP_VALIDATE_SECRET": "validate_secret", "SCEP_NOTIFY_SECRET": "notify_secret"} {
+		if os.Getenv(k) == "" && os.Getenv(k+"_FILE") == "" && !strings.Contains(body, key) {
 			t.Setenv(k, "c2VjcmV0")
 		}
 	}
@@ -29,8 +47,6 @@ func TestLoadValidWithDefaults(t *testing.T) {
 	p := writeConfig(t, `
 server:
   listen: ":9090"
-webhook:
-  secret: "c2VjcmV0"
 intune:
   tenant_id: "t"
   client_id: "c"
@@ -53,8 +69,8 @@ intune:
 
 func TestEnvOverrides(t *testing.T) {
 	t.Setenv("INTUNE_CLIENT_SECRET", "env-secret")
-	t.Setenv("SCEP_VALIDATE_SECRET", "env-validate")
-	t.Setenv("SCEP_NOTIFY_SECRET", "env-notify")
+	t.Setenv("SCEP_VALIDATE_SECRET", validateB64)
+	t.Setenv("SCEP_NOTIFY_SECRET", notifyB64)
 	p := writeConfig(t, `
 intune:
   tenant_id: "t"
@@ -67,10 +83,10 @@ intune:
 	if cfg.Intune.ClientSecret != "env-secret" {
 		t.Errorf("client secret = %q", cfg.Intune.ClientSecret)
 	}
-	if cfg.Webhook.ValidateSecret != "env-validate" {
+	if cfg.Webhook.ValidateSecret != validateB64 {
 		t.Errorf("validate secret = %q", cfg.Webhook.ValidateSecret)
 	}
-	if cfg.Webhook.NotifySecret != "env-notify" {
+	if cfg.Webhook.NotifySecret != notifyB64 {
 		t.Errorf("notify secret = %q", cfg.Webhook.NotifySecret)
 	}
 }
@@ -90,8 +106,6 @@ func TestValidateMissingRequired(t *testing.T) {
 
 func TestTLSRequiresCertKey(t *testing.T) {
 	p := writeConfig(t, `
-webhook:
-  secret: "c2VjcmV0"
 intune:
   tenant_id: "t"
   client_id: "c"
@@ -292,7 +306,9 @@ func clearEnv(t *testing.T) {
 		"INTUNE_CLIENT_SECRET", "INTUNE_TENANT_ID", "INTUNE_CLIENT_ID",
 		"SCEP_VALIDATE_SECRET", "SCEP_NOTIFY_SECRET",
 		"INTUNE_AUTHORITY_HOST", "INTUNE_GRAPH_URL", "INTUNE_RESOURCE_URL", "INTUNE_APP_ID",
-		"SCEP_ALLOW_UNSIGNED",
+		"SCEP_ALLOW_UNSIGNED", "INTUNE_AUTH", "INTUNE_CLIENT_SECRET_FILE", "INTUNE_FEDERATED_TOKEN_FILE",
+		"SCEP_VALIDATE_SECRET_FILE", "SCEP_NOTIFY_SECRET_FILE",
+		"AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_FEDERATED_TOKEN_FILE",
 	} {
 		t.Setenv(k, "")
 	}
@@ -529,5 +545,296 @@ logging:
 	}
 	if l := cfg.Logging; l.Output != "stderr" || l.Format != "text" || l.Level != "debug" {
 		t.Errorf("explicit = %+v, want stderr/text/debug", l)
+	}
+}
+
+func TestWebhookKeysDecoded(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	cfg, err := Load(writeConfig(t, minimalIntune))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, n := cfg.WebhookKeys()
+	if !bytes.Equal(v, bytes.Repeat([]byte{'v'}, 64)) || !bytes.Equal(n, bytes.Repeat([]byte{'n'}, 64)) {
+		t.Fatalf("keys not decoded: %q %q", v, n)
+	}
+}
+
+func writeSecret(t *testing.T, val string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(p, []byte(val), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestSecretsFromFiles(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load(writeConfig(t, `
+webhook:
+  validate_secret_file: "`+writeSecret(t, validateB64+"\n")+`"
+  notify_secret_file: "`+writeSecret(t, notifyB64)+`"
+intune:
+  tenant_id: "t"
+  client_id: "c"
+  client_secret_file: "`+writeSecret(t, "s3cret\n")+`"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Webhook.ValidateSecret != validateB64 || cfg.Webhook.NotifySecret != notifyB64 {
+		t.Errorf("webhook secrets not read from files")
+	}
+	if cfg.Intune.ClientSecret != "s3cret" {
+		t.Errorf("client secret = %q, want trimmed file content", cfg.Intune.ClientSecret)
+	}
+}
+
+func TestSecretFileFromEnv(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SCEP_VALIDATE_SECRET_FILE", writeSecret(t, validateB64))
+	t.Setenv("SCEP_NOTIFY_SECRET_FILE", writeSecret(t, notifyB64))
+	if _, err := Load(writeConfig(t, minimalIntune)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSecretInlineAndFileIsAmbiguous(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	t.Setenv("SCEP_NOTIFY_SECRET_FILE", writeSecret(t, notifyB64))
+	_, err := Load(writeConfig(t, minimalIntune))
+	if err == nil || !strings.Contains(err.Error(), "webhook.notify_secret") {
+		t.Fatalf("err = %v, want an ambiguity error", err)
+	}
+}
+
+func TestEmptySecretFileRejected(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SCEP_VALIDATE_SECRET_FILE", writeSecret(t, "\n"))
+	t.Setenv("SCEP_NOTIFY_SECRET", notifyB64)
+	_, err := Load(writeConfig(t, minimalIntune))
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("err = %v, want empty-file error", err)
+	}
+}
+
+// A misspelt key must not be silently ignored (it would drop a secret).
+func TestUnknownKeyRejected(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	_, err := Load(writeConfig(t, minimalIntune+"webhook:\n  validate_secert: \"x\"\n"))
+	if err == nil || !strings.Contains(err.Error(), "validate_secert") {
+		t.Fatalf("err = %v, want unknown-field error", err)
+	}
+}
+
+func TestMaxRequestAge(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	cfg, err := Load(writeConfig(t, minimalIntune))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Webhook.MaxRequestAge != DefaultMaxRequestAge {
+		t.Errorf("default max_request_age = %s", cfg.Webhook.MaxRequestAge)
+	}
+	cfg, err = Load(writeConfig(t, minimalIntune+"webhook:\n  max_request_age: 2m\n"))
+	if err != nil || cfg.Webhook.MaxRequestAge != 2*time.Minute {
+		t.Fatalf("max_request_age 2m: cfg=%v err=%v", cfg, err)
+	}
+	for _, bad := range []string{"1s", "2h"} {
+		if _, err := Load(writeConfig(t, minimalIntune+"webhook:\n  max_request_age: "+bad+"\n")); err == nil {
+			t.Errorf("max_request_age %s accepted", bad)
+		}
+	}
+}
+
+const workloadIdentity = `
+intune:
+  auth: workload_identity
+`
+
+func TestWorkloadIdentityFromInjectedEnv(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	t.Setenv("AZURE_TENANT_ID", "tenant-from-webhook")
+	t.Setenv("AZURE_CLIENT_ID", "client-from-webhook")
+	t.Setenv("AZURE_FEDERATED_TOKEN_FILE", "/var/run/secrets/azure/tokens/azure-identity-token")
+	cfg, err := Load(writeConfig(t, workloadIdentity))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Intune.TenantID != "tenant-from-webhook" || cfg.Intune.ClientID != "client-from-webhook" ||
+		cfg.Intune.FederatedTokenFile != "/var/run/secrets/azure/tokens/azure-identity-token" {
+		t.Errorf("injected values not used: %+v", cfg.Intune)
+	}
+}
+
+// The bridge's own settings win over the injected AZURE_* values.
+func TestWorkloadIdentityExplicitWins(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	t.Setenv("AZURE_CLIENT_ID", "client-from-webhook")
+	t.Setenv("AZURE_TENANT_ID", "tenant-from-webhook")
+	cfg, err := Load(writeConfig(t, workloadIdentity+"  client_id: mine\n  federated_token_file: /tok\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Intune.ClientID != "mine" || cfg.Intune.FederatedTokenFile != "/tok" {
+		t.Errorf("explicit values overridden: %+v", cfg.Intune)
+	}
+}
+
+func TestWorkloadIdentityRequiresTokenFile(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	t.Setenv("AZURE_FEDERATED_TOKEN_FILE", "")
+	_, err := Load(writeConfig(t, workloadIdentity+"  tenant_id: t\n  client_id: c\n"))
+	if err == nil || !strings.Contains(err.Error(), "intune.federated_token_file") {
+		t.Fatalf("err = %v, want federated_token_file required", err)
+	}
+}
+
+func TestWorkloadIdentityRefusesClientSecret(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	_, err := Load(writeConfig(t, workloadIdentity+"  tenant_id: t\n  client_id: c\n  client_secret: s\n  federated_token_file: /tok\n"))
+	if err == nil || !strings.Contains(err.Error(), "client_secret must be empty") {
+		t.Fatalf("err = %v, want client_secret refused", err)
+	}
+}
+
+func TestClientSecretModeRefusesTokenFile(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	_, err := Load(writeConfig(t, minimalIntune+"  federated_token_file: /tok\n"))
+	if err == nil || !strings.Contains(err.Error(), "federated_token_file") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestUnknownAuthRejected(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	t.Setenv("INTUNE_AUTH", "managed_identity")
+	_, err := Load(writeConfig(t, minimalIntune))
+	if err == nil || !strings.Contains(err.Error(), "INTUNE_AUTH") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestTLSClientAuthSettings(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	tls := "server:\n  tls:\n    enabled: %s\n    cert: c\n    key: k\n%s"
+	for name, tc := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"client ca":               {fmt.Sprintf(tls, "true", "    client_ca: ca.pem\n    client_dns_names: [ca.example]\n"), true},
+		"names without ca":        {fmt.Sprintf(tls, "true", "    client_dns_names: [ca.example]\n"), false},
+		"client ca without tls":   {fmt.Sprintf(tls, "false", "    client_ca: ca.pem\n"), false},
+		"min version 1.2":         {fmt.Sprintf(tls, "true", "    min_version: \"1.2\"\n"), true},
+		"min version 1.1 refused": {fmt.Sprintf(tls, "true", "    min_version: \"1.1\"\n"), false},
+	} {
+		_, err := Load(writeConfig(t, minimalIntune+tc.body))
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok=%v", name, err, tc.ok)
+		}
+	}
+}
+
+// A secret that is not base64 is refused, naming the key and how to get it.
+func TestWebhookSecretNotBase64(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SCEP_VALIDATE_SECRET", "not base64!")
+	t.Setenv("SCEP_NOTIFY_SECRET", notifyB64)
+	_, err := Load(writeConfig(t, minimalIntune))
+	if err == nil || !strings.Contains(err.Error(), "webhook.validate_secret") || !strings.Contains(err.Error(), "must be base64") {
+		t.Fatalf("err = %v, want a base64 error naming webhook.validate_secret", err)
+	}
+}
+
+// Under allow_unsigned an empty secret decodes to an empty key, and the other
+// secret is still decoded.
+func TestWebhookKeysAllowUnsigned(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SCEP_ALLOW_UNSIGNED", "true")
+	p := writeConfig(t, minimalIntune)
+	t.Setenv("SCEP_VALIDATE_SECRET", validateB64)
+	t.Setenv("SCEP_NOTIFY_SECRET", "")
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, n := cfg.WebhookKeys(); len(v) != 64 || len(n) != 0 {
+		t.Fatalf("keys = %d and %d bytes, want 64 and 0", len(v), len(n))
+	}
+}
+
+// INTUNE_CLIENT_SECRET_FILE supplies the client secret, trimmed.
+func TestClientSecretFileFromEnv(t *testing.T) {
+	clearEnv(t)
+	setSecrets(t)
+	t.Setenv("INTUNE_CLIENT_SECRET_FILE", writeSecret(t, "from-file\n"))
+	cfg, err := Load(writeConfig(t, "intune:\n  tenant_id: t\n  client_id: c\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Intune.ClientSecret != "from-file" {
+		t.Errorf("client secret = %q", cfg.Intune.ClientSecret)
+	}
+}
+
+func TestSecretFileErrors(t *testing.T) {
+	big := writeSecret(t, strings.Repeat("x", maxSecretFileBytes+1))
+	for name, tc := range map[string]struct{ path, want string }{
+		"missing":   {filepath.Join(t.TempDir(), "absent"), "no such file"},
+		"too large": {big, "larger than"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("SCEP_VALIDATE_SECRET_FILE", tc.path)
+			t.Setenv("SCEP_NOTIFY_SECRET", notifyB64)
+			_, err := Load(writeConfig(t, minimalIntune))
+			if err == nil || !strings.Contains(err.Error(), "webhook.validate_secret_file") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a webhook.validate_secret_file error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// A config is one YAML document: a later one (for example pasted from a
+// Kubernetes manifest) would otherwise be silently ignored.
+func TestMultipleDocumentsRejected(t *testing.T) {
+	for name, tail := range map[string]string{
+		"second document":                "---\nserver: {tls: {enabled: true}}\n",
+		"unknown key in second document": "---\nwebhook: {validate_secert: x}\n",
+		"explicit null second document":  "---\nnull\n",
+		"third document after an empty":  "---\n---\nserver: {listen: \":1\"}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearEnv(t)
+			setSecrets(t)
+			_, err := Load(writeConfig(t, minimalIntune+tail))
+			if err == nil || !strings.Contains(err.Error(), "one YAML document") {
+				t.Fatalf("err = %v, want a multiple-documents error", err)
+			}
+		})
+	}
+	// A leading document marker, a final "..." end marker, and trailing empty
+	// documents (a bare "---", as templating often leaves) hold one document.
+	for _, body := range []string{
+		"---\n" + minimalIntune, minimalIntune + "...\n",
+		minimalIntune + "---\n", minimalIntune + "--- # end\n", minimalIntune + "---\n---\n",
+	} {
+		clearEnv(t)
+		setSecrets(t)
+		if _, err := Load(writeConfig(t, body)); err != nil {
+			t.Errorf("%q: %v", body, err)
+		}
 	}
 }

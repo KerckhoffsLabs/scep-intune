@@ -98,3 +98,21 @@ func TestNewEntraTokens(t *testing.T) {
 		t.Error("cancelled context: want an error")
 	}
 }
+
+func TestNewWorkloadIdentityTokens(t *testing.T) {
+	t.Setenv(azureAuthorityHostEnv, "")
+	if _, err := NewWorkloadIdentityTokens("not a tenant!", "client", "/token", ""); err == nil {
+		t.Error("invalid tenant ID: want an error")
+	}
+	tok, err := NewWorkloadIdentityTokens("00000000-0000-0000-0000-000000000001", "client", "/no/such/token", "https://entra-mock.example/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As in TestNewEntraTokens, a cancelled context checks the error path
+	// without a network.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := tok.Token(ctx, "https://graph.microsoft.com/.default"); err == nil {
+		t.Error("cancelled context: want an error")
+	}
+}

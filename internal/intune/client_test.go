@@ -52,11 +52,11 @@ func newTestServer(t *testing.T, validateCode string) (*httptest.Server, *[]byte
 	})
 	mux.HandleFunc("/"+pathNotifySuccess, func(w http.ResponseWriter, r *http.Request) {
 		lastBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(codeResponse{Code: "Success"})
 	})
 	mux.HandleFunc("/"+pathNotifyFailure, func(w http.ResponseWriter, r *http.Request) {
 		lastBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(codeResponse{Code: "Success"})
 	})
 	srv = httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -155,13 +155,24 @@ func serveValidate(t *testing.T, status int, body string) *httptest.Server {
 	return srv
 }
 
-// Only an exact "Success" allows: a 200 without that code is a rejection,
-// never an allow.
-func TestValidateWithoutSuccessCodeIsRejected(t *testing.T) {
-	for _, body := range []string{`{}`, `null`, `{"code":""}`, `{"code":"success"}`, `{"errorDescription":"Success"}`} {
+// Only an exact "Success" allows. Another code is Intune's rejection; a 200
+// with no code at all isn't Intune's answer (a proxy's, say), so it is an
+// error step-ca retries rather than a rejection: neither ever allows.
+func TestValidateWithoutSuccessCodeIsNotAllowed(t *testing.T) {
+	for body, rejected := range map[string]bool{
+		`{}`:                             false,
+		`null`:                           false,
+		`{"code":""}`:                    false,
+		`{"errorDescription":"Success"}`: false,
+		`{"code":"success"}`:             true,
+		`{"code":"ChallengeExpired"}`:    true,
+	} {
 		err := newTestClient(serveValidate(t, http.StatusOK, body)).Validate(context.Background(), "txn", []byte("der"))
-		if !errors.Is(err, ErrRejected) {
-			t.Errorf("body %s: err = %v, want ErrRejected", body, err)
+		if err == nil || errors.Is(err, ErrRejected) != rejected {
+			t.Errorf("body %s: err = %v, want an error with rejection = %v", body, err, rejected)
+		}
+		if !rejected && (err == nil || !strings.Contains(err.Error(), "no code")) {
+			t.Errorf("body %s: err = %v, want it to say the response has no code", body, err)
 		}
 	}
 }
@@ -194,6 +205,56 @@ func TestNotifyFailureTruncates(t *testing.T) {
 	}
 	if got := len(nb.Notification.ErrorDescription); got != 255 {
 		t.Fatalf("errorDescription length = %d, want 255", got)
+	}
+}
+
+// A notification is acknowledged only by code "Success". Any other code is
+// Intune refusing it; a 200 without a code, or without JSON, is not an answer
+// from Intune. Either way it is an error, so it is logged and step-ca sees 502.
+func TestNotifyChecksResponseCode(t *testing.T) {
+	cert := testCert(t)
+	for name, tc := range map[string]struct {
+		reply    string
+		wantErr  string // "" for no error
+		rejected bool
+	}{
+		"success":  {`{"code":"Success"}`, "", false},
+		"refused":  {`{"code":"ChallengeDecryptionError","errorDescription":"bad"}`, "ChallengeDecryptionError: bad", true},
+		"no code":  {`{}`, "has no code", false},
+		"not json": {`<html>`, "decode", false},
+	} {
+		for _, kind := range []string{"success", "failure"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				mux := http.NewServeMux()
+				var srv *httptest.Server
+				mux.HandleFunc("/v1.0/servicePrincipals/", func(w http.ResponseWriter, _ *http.Request) {
+					_ = json.NewEncoder(w).Encode(discoveryResponse{Value: []endpoint{
+						{ProviderName: validationServiceName, URI: srv.URL},
+					}})
+				})
+				reply := func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, tc.reply) }
+				mux.HandleFunc("/"+pathNotifySuccess, reply)
+				mux.HandleFunc("/"+pathNotifyFailure, reply)
+				srv = httptest.NewServer(mux)
+				t.Cleanup(srv.Close)
+				c := newTestClient(srv)
+
+				var err error
+				if kind == "success" {
+					err = c.NotifySuccess(context.Background(), "txn", []byte("der"), cert)
+				} else {
+					err = c.NotifyFailure(context.Background(), "txn", []byte("der"), -2147467259, "boom")
+				}
+				switch {
+				case tc.wantErr == "" && err != nil:
+					t.Fatalf("err = %v, want nil", err)
+				case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+					t.Fatalf("err = %v, want one containing %q", err, tc.wantErr)
+				case errors.Is(err, ErrRejected) != tc.rejected:
+					t.Fatalf("errors.Is(err, ErrRejected) = %v, want %v", errors.Is(err, ErrRejected), tc.rejected)
+				}
+			})
+		}
 	}
 }
 
@@ -386,5 +447,69 @@ func TestValidateUndecodableResponse(t *testing.T) {
 	err := newTestClient(srv).Validate(context.Background(), "txn", []byte("der"))
 	if err == nil || errors.Is(err, ErrRejected) || !strings.Contains(err.Error(), "decode validate response") {
 		t.Fatalf("err = %v, want a decode error that is not a rejection", err)
+	}
+}
+
+// A bearer token must never follow a redirect.
+func TestClientRefusesRedirects(t *testing.T) {
+	var followed bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/elsewhere", func(http.ResponseWriter, *http.Request) { followed = true })
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := New(&fakeTokens{}, "test", Endpoints{GraphURL: srv.URL + "/", ResourceURL: testResourceURL, AppID: "a"})
+	if _, err := c.discover(context.Background()); err == nil {
+		t.Fatal("discovery followed or accepted a redirect")
+	}
+	if followed {
+		t.Fatal("the redirect was followed")
+	}
+}
+
+func TestClientBoundsResponseSize(t *testing.T) {
+	srv, _ := newTestServer(t, "Success")
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"code":"` + strings.Repeat("x", maxResponseBytes) + `"}`))
+	}))
+	t.Cleanup(big.Close)
+	c := newTestClient(srv)
+	c.baseURI = big.URL
+	if err := c.Validate(context.Background(), "t", []byte("csr")); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err = %v, want size error", err)
+	}
+}
+
+func TestCheckServiceURIRejectsUserinfoQueryFragment(t *testing.T) {
+	c := New(&fakeTokens{}, "test", Endpoints{GraphURL: "https://graph.example/"})
+	for _, u := range []string{
+		"https://u:p@svc.example/", "https://svc.example/?q=1", "https://svc.example/#f", "http://svc.example/",
+		"https://svc.example#", "https://svc.example?", "https://svc.example/path?",
+	} {
+		if err := c.checkServiceURI(u); err == nil {
+			t.Errorf("%s accepted", u)
+		}
+	}
+	if err := c.checkServiceURI("https://fef.msua06.manage.microsoft.com/TrafficGateway/Service"); err != nil {
+		t.Errorf("valid URI refused: %v", err)
+	}
+}
+
+// The error names the refused URI's scheme, host and path, never its
+// userinfo, query or fragment, which may carry credentials.
+func TestCheckServiceURIErrorNamesRedactedURI(t *testing.T) {
+	c := New(&fakeTokens{}, "test", Endpoints{GraphURL: "https://graph.example/"})
+	for _, uri := range []string{
+		"https://user:hunter2@svc.example/p",
+		"https://hunter2@svc.example/p",
+		"https://svc.example/p?sig=hunter2",
+		"https://svc.example/p#hunter2",
+	} {
+		err := c.checkServiceURI(uri)
+		if err == nil || !strings.Contains(err.Error(), "https://svc.example/p") || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("%s: err = %v, want https://svc.example/p named without the secret", uri, err)
+		}
 	}
 }
