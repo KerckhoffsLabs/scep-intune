@@ -144,7 +144,7 @@ spec:
       containers:
         - name: scep-intune
           image: <your-registry>/scep-intune:<version>@sha256:<digest>
-          args: ["-config", "/etc/scep-intune/config.yaml"]
+          args: ["run", "--config", "/etc/scep-intune/config.yaml"]
           env:
             - {name: INTUNE_AUTH, value: workload_identity}
             - {name: SCEP_VALIDATE_SECRET_FILE, value: /var/run/secrets/scep/validate}

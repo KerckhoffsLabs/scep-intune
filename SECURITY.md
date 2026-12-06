@@ -4,7 +4,7 @@
 
 In scope:
 
-- the `scep-intune` bridge (`cmd/scep-intune` and the `internal/` packages it is built from);
+- the `step-intune` command, bridge and revoker (`cmd/step-intune` and the `internal/` packages it is built from);
 - webhook authentication: a request to `/validate` or `/notify` that is accepted without a valid
   `X-Smallstep-Signature`, or with a signature made with the other endpoint's secret;
 - challenge validation: an enrollment that `/validate` allows although Intune did not accept its

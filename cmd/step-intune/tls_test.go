@@ -142,7 +142,7 @@ func TestRunWorkloadIdentityMissingTokenFile(t *testing.T) {
 	cfg, logPath := writeConfig(t, "127.0.0.1:0", "")
 	rewrite(t, cfg, fmt.Sprintf("  client_secret: %q\n", clientSecret),
 		fmt.Sprintf("  auth: workload_identity\n  federated_token_file: %q\n", filepath.Join(t.TempDir(), "absent-token")))
-	if code := run(t.Context(), []string{"-config", cfg}, io.Discard, io.Discard); code != 1 {
+	if code := run(t.Context(), []string{"run", "--config", cfg}, io.Discard, io.Discard); code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
 	if log := readFile(t, logPath); !strings.Contains(log, "entra credential") || !strings.Contains(log, "workload_identity") {

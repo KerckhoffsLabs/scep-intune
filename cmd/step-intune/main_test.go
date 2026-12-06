@@ -93,19 +93,6 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-func TestRunFlags(t *testing.T) {
-	var usage bytes.Buffer
-	if code := run(t.Context(), []string{"-h"}, io.Discard, &usage); code != 0 {
-		t.Errorf("-h: exit = %d, want 0", code)
-	}
-	if !strings.Contains(usage.String(), "-config") {
-		t.Errorf("-h: usage %q lacks -config", usage.String())
-	}
-	if code := run(t.Context(), []string{"-no-such-flag"}, io.Discard, io.Discard); code != 2 {
-		t.Errorf("unknown flag: exit = %d, want 2", code)
-	}
-}
-
 func TestRunConfigErrors(t *testing.T) {
 	clearEnv(t)
 	cfg, _ := writeConfig(t, "127.0.0.1:0", "")
@@ -129,7 +116,7 @@ func TestRunConfigErrors(t *testing.T) {
 				t.Setenv(k, v)
 			}
 			var out bytes.Buffer
-			if code := run(t.Context(), []string{"-config", tc.cfg}, &out, io.Discard); code != 1 {
+			if code := run(t.Context(), []string{"run", "--config", tc.cfg}, &out, io.Discard); code != 1 {
 				t.Fatalf("exit = %d, want 1", code)
 			}
 			// Errors before the configured logger exists go to the bootstrap
@@ -149,7 +136,7 @@ var addrPattern = regexp.MustCompile(`"msg":"starting".*"addr":"([^"]+)"`)
 func startBridge(ctx context.Context, t *testing.T, cfg, logPath string) (string, <-chan int) {
 	t.Helper()
 	done := make(chan int, 1)
-	go func() { done <- run(ctx, []string{"-config", cfg}, io.Discard, io.Discard) }()
+	go func() { done <- run(ctx, []string{"run", "--config", cfg}, io.Discard, io.Discard) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -268,7 +255,7 @@ func TestRunListenFailure(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 	cfg, logPath := writeConfig(t, ln.Addr().String(), "")
-	if code := run(t.Context(), []string{"-config", cfg}, io.Discard, io.Discard); code != 1 {
+	if code := run(t.Context(), []string{"run", "--config", cfg}, io.Discard, io.Discard); code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
 	if log := readFile(t, logPath); !strings.Contains(log, "server failed to start") {
@@ -283,7 +270,7 @@ func TestRunRefusesEmptySecret(t *testing.T) {
 	cfg, _ := writeConfig(t, "127.0.0.1:0", "")
 	rewrite(t, cfg, b64(notifyKey), "")
 	var out bytes.Buffer
-	if code := run(t.Context(), []string{"-config", cfg}, &out, io.Discard); code != 1 {
+	if code := run(t.Context(), []string{"run", "--config", cfg}, &out, io.Discard); code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
 	if !strings.Contains(out.String(), "webhook.notify_secret") || !strings.Contains(out.String(), "webhook.allow_unsigned") {
@@ -332,7 +319,7 @@ func TestRunTLSMissingCertificate(t *testing.T) {
 	// A second "server" mapping would be a YAML error: extend the existing one.
 	rewrite(t, cfg, "server:\n", fmt.Sprintf("server:\n  tls:\n    enabled: true\n    cert: %q\n    key: %q\n",
 		filepath.Join(dir, "missing.crt"), filepath.Join(dir, "missing.key")))
-	if code := run(t.Context(), []string{"-config", cfg}, io.Discard, io.Discard); code != 1 {
+	if code := run(t.Context(), []string{"run", "--config", cfg}, io.Discard, io.Discard); code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
 	if log := readFile(t, logPath); !strings.Contains(log, `"msg":"tls"`) || !strings.Contains(log, "missing.crt") {

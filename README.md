@@ -41,11 +41,11 @@ a valid signature are rejected.
 ## Quick start
 
 ```bash
-go build -o bin/scep-intune ./cmd/scep-intune
+go build -o bin/step-intune ./cmd/step-intune
 
 INTUNE_TENANT_ID=… INTUNE_CLIENT_ID=… INTUNE_CLIENT_SECRET=… \
 SCEP_VALIDATE_SECRET=… SCEP_NOTIFY_SECRET=… \
-  ./bin/scep-intune -config config.example.yaml
+  ./bin/step-intune run --config config.example.yaml
 ```
 
 Both webhook secrets are required: the bridge refuses to start without them
@@ -67,7 +67,7 @@ TLS-terminating reverse proxy in front of the bridge.
 ## Revocation
 
 When Intune asks for a certificate to be revoked (a device retired or wiped, a
-profile removed), `scep-intune revoke` carries it out on step-ca and reports the
+profile removed), `step-intune revoke` carries it out on step-ca and reports the
 result to Intune. It is the same binary, run on a schedule (a CronJob), and it
 uses a step-ca JWK provisioner that can revoke but not issue:
 [docs/revocation.md](docs/revocation.md).

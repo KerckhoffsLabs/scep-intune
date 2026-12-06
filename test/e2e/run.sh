@@ -7,7 +7,7 @@
 #                            ▼
 #                         bridge ──HTTPS──▶ intune-mock (Entra, Graph, Intune)
 #
-#   scep-intune revoke ──HTTPS──▶ intune-mock (revocation requests)
+#   step-intune revoke ──HTTPS──▶ intune-mock (revocation requests)
 #            └──────────HTTPS──▶ step-ca /1.0/revoke (JWK provisioner "intune-revoke")
 #
 # Everything runs as local processes on 127.0.0.1; all state lives in
@@ -61,7 +61,7 @@ wait_for() {
 log "Tools and binaries"
 BIN="$BIN" bash "$ROOT/test/e2e/tools.sh"
 export PATH="$BIN:$PATH"
-(cd "$ROOT" && go build -o "$BIN/scep-intune" ./cmd/scep-intune && go build -o "$BIN/intune-mock" ./cmd/intune-mock)
+(cd "$ROOT" && go build -o "$BIN/step-intune" ./cmd/step-intune && go build -o "$BIN/intune-mock" ./cmd/intune-mock)
 step version | head -1
 step-ca version | head -1
 
@@ -182,7 +182,7 @@ bridge_cmd() { # bridge_cmd [extra env assignments...]: execs the bridge; call i
   exec env SSL_CERT_FILE="$STATE/root_ca.crt" \
     SCEP_VALIDATE_SECRET="$VALIDATE_SECRET" SCEP_NOTIFY_SECRET="$NOTIFY_SECRET" \
     INTUNE_AUTHORITY_HOST="https://$MOCK/" INTUNE_GRAPH_URL="https://$MOCK/" \
-    "$@" "${BRIDGE_WRAP[@]}" scep-intune -config "$BRIDGE_CONFIG"
+    "$@" "${BRIDGE_WRAP[@]}" step-intune run --config "$BRIDGE_CONFIG"
 }
 start_bridge() { # start_bridge [extra env assignments...]
   bridge_cmd "$@" >>"$STATE/bridge.log" 2>&1 &
@@ -302,7 +302,7 @@ records | jq -e --arg c "$c" '.[0].kind == "validate" and .[0].challenge == $c a
   fail "unexpected mock records with workload identity: $(records)"
 echo "issued and reported using the federated token"
 
-log "Case 6: Intune revocation requests → revoked on step-ca by \`scep-intune revoke\`"
+log "Case 6: Intune revocation requests → revoked on step-ca by \`step-intune revoke\`"
 # A JWK provisioner of its own, whose certificate template always fails: its
 # key can sign revocation tokens but never get a certificate issued.
 printf 'e2e-revoke-password' >revoke.pass
@@ -338,7 +338,7 @@ queue_revocation() { # queue_revocation <serial> <issuer>: prints the request co
 }
 run_revoke() { # run_revoke: runs one batch; returns its exit status, log in revoke.log
   env SSL_CERT_FILE="$STATE/root_ca.crt" INTUNE_AUTHORITY_HOST="https://$MOCK/" INTUNE_GRAPH_URL="https://$MOCK/" \
-    timeout 60 scep-intune revoke -config revoke.yaml >revoke.log 2>&1
+    timeout 60 step-intune revoke --config revoke.yaml >revoke.log 2>&1
 }
 
 restart_mock # back to client secrets (Case 5 pinned a federated assertion)
@@ -346,7 +346,7 @@ reset_records
 serial="$(step certificate inspect ok.crt --format json | jq -r .serial_number)"
 other="$(queue_revocation 1234567 "Contoso Issuing CA")"
 ctx="$(queue_revocation "$serial" "E2E Intermediate CA")"
-run_revoke || { cat revoke.log; fail "scep-intune revoke failed"; }
+run_revoke || { cat revoke.log; fail "step-intune revoke failed"; }
 records | jq -e --arg c "$ctx" --arg s "$serial" '
   length == 1 and .[0].kind == "revocation" and .[0].requestContext == $c and
   .[0].serialNumber == $s and .[0].succeeded == true' >/dev/null ||
@@ -368,7 +368,7 @@ echo "revoked serial $serial and reported it to Intune; step-ca refuses to renew
 reset_records
 again="$(queue_revocation "$serial" "E2E Intermediate CA")"
 bad="$(queue_revocation "not-a-serial" "E2E Intermediate CA")"
-if run_revoke; then cat revoke.log; fail "scep-intune revoke exited 0 with a failed request"; fi
+if run_revoke; then cat revoke.log; fail "step-intune revoke exited 0 with a failed request"; fi
 records | jq -e --arg a "$again" --arg b "$bad" '
   length == 2 and
   (map(select(.requestContext == $a))[0] | .succeeded == true) and

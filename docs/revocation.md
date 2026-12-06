@@ -1,13 +1,13 @@
-# Revocation: `scep-intune revoke`
+# Revocation: `step-intune revoke`
 
 When a device is retired, wiped or removed from Intune, or when its SCEP profile
 is removed, Intune asks the CA to revoke the device's certificate. It queues a
 **revocation request** that the CA's connector must download, carry out, and
-answer. `scep-intune revoke` is that connector for step-ca. Each run handles one
+answer. `step-intune revoke` is that connector for step-ca. Each run handles one
 batch and exits:
 
 ```
-scep-intune revoke ──▶ Intune   downloadRevocationRequests (only this CA's: revoke.issuer_name)
+step-intune revoke ──▶ Intune   downloadRevocationRequests (only this CA's: revoke.issuer_name)
         │
         ├────────────▶ step-ca  POST /1.0/revoke, one per request (a JWK provisioner's one-time token)
         │
@@ -18,7 +18,7 @@ Run it on a schedule: a Kubernetes CronJob every 15 minutes is enough. Intune
 sends again any request it has no result for, so a run that fails loses
 nothing.
 
-The bridge itself plays no part: `scep-intune revoke` is the same binary and
+The bridge itself plays no part: `step-intune revoke` is the same binary and
 reads the same config format, plus a `revoke:` section.
 
 ## The Intune API
@@ -128,7 +128,7 @@ certificate carries.
 ## 3. Running it
 
 ```sh
-scep-intune revoke -config /etc/scep-intune/revoke.yaml
+step-intune revoke --config /etc/scep-intune/revoke.yaml
 ```
 
 As a Kubernetes CronJob, next to the bridge, with the same Entra credential
@@ -154,7 +154,7 @@ spec:
           containers:
             - name: revoke
               image: <your-registry>/scep-intune:<version>@sha256:<digest>   # the bridge's image
-              args: [revoke, -config, /etc/scep-intune/revoke.yaml]
+              args: [revoke, --config, /etc/scep-intune/revoke.yaml]
               securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
               volumeMounts:
                 - {name: config, mountPath: /etc/scep-intune/revoke.yaml, subPath: revoke.yaml, readOnly: true}

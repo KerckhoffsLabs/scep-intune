@@ -19,7 +19,7 @@ CI runs `go test -race -vet=all ./...` and golangci-lint.
 | `GET /v1.0/servicePrincipals/appId={app}/endpoints` | Graph service discovery (points at the mock itself) |
 | `POST /intune/ScepActions/validateRequest` | Intune challenge validation |
 | `POST /intune/ScepActions/successNotification`, `.../failureNotification` | Intune issuance notifications |
-| `POST /pki/CertificateAuthorityRequests/downloadRevocationRequests`, `.../uploadRevocationResults` | Intune revocation requests and results (`scep-intune revoke`) |
+| `POST /pki/CertificateAuthorityRequests/downloadRevocationRequests`, `.../uploadRevocationResults` | Intune revocation requests and results (`step-intune revoke`) |
 | `GET /_mock/requests`, `DELETE /_mock/requests` | Read and reset what the mock received |
 | `POST /_mock/revocations`, `GET`, `DELETE` | Queue a revocation request (`{"serialNumber": "...", "issuerName": "..."}`), list and clear the queue |
 | `GET /healthz` | Liveness |
@@ -83,7 +83,7 @@ and make the bridge trust the mock's certificate:
 INTUNE_AUTHORITY_HOST=https://intune-mock:8443/ \
 INTUNE_GRAPH_URL=https://intune-mock:8443/ \
 SSL_CERT_FILE=/path/to/ca-that-signed-mock.crt \
-./bin/scep-intune -config config.yaml
+./bin/step-intune run --config config.yaml
 ```
 
 `tenant_id`, `client_id` and `client_secret` are still required, but any values

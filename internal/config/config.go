@@ -134,7 +134,7 @@ type StepCA struct {
 	PasswordFile string `yaml:"password_file"`
 }
 
-// Revoke configures `scep-intune revoke`, which carries out Intune's
+// Revoke configures `step-intune revoke`, which carries out Intune's
 // certificate revocation requests on step-ca. The bridge ignores it.
 type Revoke struct {
 	// IssuerName is the issuing CA's common name, as the bridge reports it to
@@ -197,7 +197,7 @@ func LoadRevoke(path string) (*Config, error) {
 }
 
 func load(path string, forRevoke bool) (*Config, error) {
-	b, err := os.ReadFile(path) //nolint:gosec // G304: the path is the operator's own -config flag
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the path is the operator's own --config flag
 	if err != nil {
 		return nil, err
 	}

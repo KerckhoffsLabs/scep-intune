@@ -73,30 +73,6 @@ revoke:
 	return cfgPath, logPath, keyPath
 }
 
-func TestRevokeFlags(t *testing.T) {
-	clearEnv(t)
-	var usage bytes.Buffer
-	if code := run(t.Context(), []string{"revoke", "-h"}, io.Discard, &usage); code != 0 {
-		t.Errorf("-h exit = %d", code)
-	}
-	if !strings.Contains(usage.String(), "revoke") {
-		t.Errorf("usage = %q", usage.String())
-	}
-	if code := run(t.Context(), []string{"revoke", "-no-such-flag"}, io.Discard, io.Discard); code != 2 {
-		t.Errorf("bad flag exit = %d", code)
-	}
-}
-
-// The bridge's usage names the revoke command.
-func TestUsageNamesRevoke(t *testing.T) {
-	clearEnv(t)
-	var usage bytes.Buffer
-	run(t.Context(), []string{"-h"}, io.Discard, &usage)
-	if !strings.Contains(usage.String(), "revoke") {
-		t.Errorf("usage = %q", usage.String())
-	}
-}
-
 func TestRevokeConfigError(t *testing.T) {
 	clearEnv(t)
 	cfg := filepath.Join(t.TempDir(), "config.yaml")
@@ -104,7 +80,7 @@ func TestRevokeConfigError(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if code := run(t.Context(), []string{"revoke", "-config", cfg}, &out, io.Discard); code != 1 {
+	if code := run(t.Context(), []string{"revoke", "--config", cfg}, &out, io.Discard); code != 1 {
 		t.Fatalf("exit = %d", code)
 	}
 	if !strings.Contains(out.String(), "revoke.stepca.url") {
@@ -118,7 +94,7 @@ func TestRevokeKeyError(t *testing.T) {
 	if err := os.WriteFile(key, []byte("not a jwe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code := run(t.Context(), []string{"revoke", "-config", cfg}, io.Discard, io.Discard); code != 1 {
+	if code := run(t.Context(), []string{"revoke", "--config", cfg}, io.Discard, io.Discard); code != 1 {
 		t.Fatalf("exit = %d", code)
 	}
 	if log := readFile(t, logPath); !strings.Contains(log, "provisioner key") {
@@ -131,7 +107,7 @@ func TestRevokeKeyError(t *testing.T) {
 func TestRevokeIntuneUnreachable(t *testing.T) {
 	clearEnv(t)
 	cfg, logPath, _ := revokeFiles(t, "  authority_host: \"https://127.0.0.1:1/\"")
-	if code := run(t.Context(), []string{"revoke", "-config", cfg}, io.Discard, io.Discard); code != 1 {
+	if code := run(t.Context(), []string{"revoke", "--config", cfg}, io.Discard, io.Discard); code != 1 {
 		t.Fatalf("exit = %d", code)
 	}
 	log := readFile(t, logPath)

@@ -31,7 +31,7 @@ webhooks. step-ca stays vanilla and upgradeable.
 | **step-ca** | The SCEP server. Holds the CA keys, decrypts SCEP envelopes, issues certs. Configured with an `intune` SCEP provisioner and two webhooks pointing at the bridge. |
 | **scep-intune** (this bridge) | Stateless HTTP service. Verifies step-ca's signed webhook calls, translates them to Intune's validation/notification API. Holds no keys. |
 | **Microsoft Intune** | Issues the per-enrollment challenge embedded in the device CSR; validates it via `ScepRequestValidationFEService`; tracks issuance. |
-| **scep-intune revoke** | The same binary, run on a schedule: downloads Intune's revocation requests (`PkiConnectorFEService`), revokes each certificate on step-ca with a revoke-only JWK provisioner's token, and reports the results. See [revocation.md](revocation.md). |
+| **step-intune revoke** | The same binary, run on a schedule: downloads Intune's revocation requests (`PkiConnectorFEService`), revokes each certificate on step-ca with a revoke-only JWK provisioner's token, and reports the results. See [revocation.md](revocation.md). |
 | **Entra ID app** | The application identity the bridge uses to call Intune + Microsoft Graph (for endpoint discovery). |
 
 ## Request flow

@@ -60,7 +60,7 @@ matters too (enrolment stops), but integrity of the allow decision comes first.
   setting one both inline and as a file is refused.
 - The Entra authority host is pinned by `intune.authority_host`;
   `AZURE_AUTHORITY_HOST` can't redirect the credential.
-- `scep-intune revoke` holds a step-ca JWK provisioner's encrypted key and its
+- `step-intune revoke` holds a step-ca JWK provisioner's encrypted key and its
   password. Use a provisioner of its own whose X.509 template always fails, so
   the key can revoke any of the CA's certificates but get none issued
   ([revocation.md](revocation.md)). It refuses a request naming another CA, and
