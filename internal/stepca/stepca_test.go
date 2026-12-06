@@ -358,3 +358,19 @@ func TestLoadKeyJSONSerialization(t *testing.T) {
 		t.Fatalf("key = %+v", key)
 	}
 }
+
+// Errors are logged: they never carry the password or the decrypted key.
+func TestLoadKeyErrorsCarryNoSecret(t *testing.T) {
+	_, keyFile := newKey(t)
+	if _, err := LoadKey(keyFile, writeFile(t, "password", "hunter2-wrong")); err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("wrong password: err = %v", err)
+	}
+	// Encrypted with the right password, but not a JWK: the plaintext must not leak.
+	enc, _ := jose.NewEncrypter(jose.A256GCM, jose.Recipient{Algorithm: jose.PBES2_HS256_A128KW, Key: []byte(testPassword), PBES2Count: 4096}, nil)
+	obj, _ := enc.Encrypt([]byte(`{"kty":"EC","d":"secret-d-value"`))
+	s, _ := obj.CompactSerialize()
+	_, err := LoadKey(writeFile(t, "key", s), writeFile(t, "password", testPassword))
+	if err == nil || strings.Contains(err.Error(), "secret-d-value") || strings.Contains(err.Error(), testPassword) {
+		t.Fatalf("not a JWK: err = %v", err)
+	}
+}

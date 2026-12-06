@@ -126,13 +126,15 @@ func LoadKey(keyFile, passwordFile string) (*jose.JSONWebKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stepca: key: %s is not a password-encrypted JWE: %w", keyFile, err)
 	}
+	// The errors below never wrap the cause: it comes from the password and
+	// the decrypted private key, and errors are logged.
 	plain, err := obj.Decrypt(pw)
 	if err != nil {
-		return nil, fmt.Errorf("stepca: key: decrypt %s (wrong password?): %w", keyFile, err)
+		return nil, fmt.Errorf("stepca: key: can't decrypt %s: wrong password, or not a provisioner key", keyFile)
 	}
 	var key jose.JSONWebKey
-	if err := json.Unmarshal(plain, &key); err != nil {
-		return nil, fmt.Errorf("stepca: key: %w", err)
+	if json.Unmarshal(plain, &key) != nil {
+		return nil, fmt.Errorf("stepca: key: %s doesn't decrypt to a JWK", keyFile)
 	}
 	if key.IsPublic() {
 		return nil, fmt.Errorf("stepca: key: %s holds a public key, not the provisioner's private key", keyFile)
