@@ -332,7 +332,8 @@ revoke:
 YAML
 REVOCATIONS="https://$MOCK/_mock/revocations"
 queue_revocation() { # queue_revocation <serial> <issuer>: prints the request context
-  jq -cn --arg s "$1" --arg i "$2" '{serialNumber: $s, issuerName: $i}' |
+  local serial=$1 issuer=$2
+  jq -cn --arg s "$serial" --arg i "$issuer" '{serialNumber: $s, issuerName: $i}' |
     curl -fsS --cacert root_ca.crt -X POST -H 'Content-Type: application/json' --data-binary @- "$REVOCATIONS" |
     jq -r .requestContext
 }
