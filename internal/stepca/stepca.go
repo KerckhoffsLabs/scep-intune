@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -108,13 +109,20 @@ func LoadKey(keyFile, passwordFile string) (*jose.JSONWebKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stepca: key: %w", err)
 	}
+	// Nothing read from or about the password file goes into an error, which
+	// is logged: only what went wrong.
 	pw, err := readFile(passwordFile)
-	if err != nil {
-		return nil, fmt.Errorf("stepca: password: %w", err)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, errors.New("stepca: the password file doesn't exist")
+	case errors.Is(err, fs.ErrPermission):
+		return nil, errors.New("stepca: the password file can't be read: permission denied")
+	case err != nil:
+		return nil, errors.New("stepca: the password file can't be read")
 	}
 	pw = bytes.TrimSpace(pw)
 	if len(pw) == 0 {
-		return nil, fmt.Errorf("stepca: password: %s is empty", passwordFile)
+		return nil, errors.New("stepca: the password file is empty")
 	}
 	keyAlgs := []jose.KeyAlgorithm{jose.PBES2_HS256_A128KW, jose.PBES2_HS384_A192KW, jose.PBES2_HS512_A256KW}
 	encs := []jose.ContentEncryption{jose.A128GCM, jose.A192GCM, jose.A256GCM}

@@ -187,5 +187,6 @@ the CRL when the CRL is enabled.
 | --- | --- |
 | `requests=0` while Intune shows revocations pending | `revoke.issuer_name` differs from the CN the bridge reports (the issuing intermediate's) |
 | `4103`: `step-ca refused the revocation token` | Wrong key or password, provisioner renamed or removed, the URL's host isn't one of step-ca's `dnsNames`, or the clocks differ by more than a minute |
-| `provisioner key: ... wrong password?` | `password_file` doesn't decrypt `key_file` |
+| `provisioner key: ... can't decrypt ...: wrong password, or not a provisioner key` | `password_file` doesn't decrypt `key_file` |
+| `provisioner key: the password file doesn't exist` (or is empty, or can't be read) | `password_file` is wrong or not mounted; errors never name that file, so check the config |
 | `PkiConnectorFEService endpoint not found in discovery` | Graph doesn't list the revocation service for this tenant or cloud |
