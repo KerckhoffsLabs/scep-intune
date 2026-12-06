@@ -48,6 +48,18 @@ logging:
   output: "stdout"          # "stdout", "stderr", or a file path (append/created)
   format: "json"            # "json" or "text"
   level: "info"             # "debug", "info", "warn", or "error"
+
+# `scep-intune revoke` only (docs/revocation.md); the bridge ignores it. The
+# revoke command reads intune, logging and revoke, and needs no server or webhook.
+revoke:
+  issuer_name: ""           # the issuing CA's common name, as the bridge reports it (required)
+  max_requests: 100         # requests per run, 1-500
+  stepca:
+    url: ""                 # step-ca's https URL; its host is one of step-ca's dnsNames (required)
+    root: ""                # PEM root step-ca's TLS certificate chains to (required)
+    provisioner: ""         # the JWK provisioner's name (required)
+    key_file: ""            # its encrypted private key: ca.json's encryptedKey (required)
+    password_file: ""       # the password that decrypts it (required)
 ```
 
 ## Environment overrides

@@ -7,6 +7,9 @@ scepclient ──HTTP──▶ step-ca (SCEP provisioner "intune")
                         │ SCEPCHALLENGE / NOTIFYING webhooks (HTTPS)
                         ▼
                      scep-intune ──HTTPS──▶ intune-mock (Entra, Graph, Intune)
+
+scep-intune revoke ──HTTPS──▶ intune-mock (revocation requests)
+         └──────────HTTPS──▶ step-ca /1.0/revoke (JWK provisioner "intune-revoke")
 ```
 
 [`run.sh`](run.sh):
@@ -28,6 +31,7 @@ Cases:
 | `reject-…` | Enrollment refused; no success notification |
 | `error-…` | Enrollment fails; the bridge logged Intune's HTTP 503 |
 | `ok-…` with a wrong `INTUNE_RESOURCE_URL` | Enrollment fails at sign-in: the mock refuses a token for an unknown resource (`invalid_resource`), as Entra does |
+| Revocation (`scep-intune revoke`) | A JWK provisioner `intune-revoke` whose template always fails can't issue. A queued request for the `ok-…` certificate is revoked on step-ca (which then refuses to renew it) and reported as succeeded; a request for another CA is not downloaded. Sent again, it is reported as succeeded (step-ca: already revoked); an invalid serial is reported as failed (`4002`) and the run exits 1 |
 | `ok-…` with `intune.auth: workload_identity` | Certificate issued and reported with no client secret configured: the bridge presents the token file (the `AZURE_*` variables the workload identity webhook injects) and the mock accepts only that exact assertion |
 
 Requirements: Linux amd64, Go (version from `go.mod`), `curl`, `unzip`, `jq`, `openssl`. Ports 8443,

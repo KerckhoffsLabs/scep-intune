@@ -1,14 +1,15 @@
 // Package intunemock is a test double for the Microsoft services the bridge
 // calls: Entra ID (OIDC metadata and client-credentials tokens), Graph service
-// discovery, and the Intune ScepActions API. It exists so the bridge can be
+// discovery, the Intune ScepActions API, and the CA revocation API. It exists so the bridge can be
 // developed and tested end to end without a Microsoft tenant. Never point a
 // production bridge at it.
 //
 // Outcomes are chosen by the SCEP challenge carried in the CSR:
 // "reject-..." is a definitive rejection, "error-..." a transient upstream
 // failure (HTTP 503), a CSR without a challenge is rejected, anything else is
-// accepted. Every validation and notification is recorded and exposed at
-// /_mock/requests.
+// accepted. Every validation, notification and revocation result is recorded
+// and exposed at /_mock/requests. Revocation requests are queued at
+// /_mock/revocations (see QueueRevocation).
 package intunemock
 
 import (
@@ -59,12 +60,19 @@ func ValidateBaseURL(s string) error {
 	return nil
 }
 
-// Record is one validation or notification the mock received.
+// Record is one validation, notification or revocation result the mock
+// received.
 type Record struct {
-	Kind          string `json:"kind"` // validate, success or failure
-	TransactionID string `json:"transactionId"`
+	Kind          string `json:"kind"` // validate, success, failure or revocation
+	TransactionID string `json:"transactionId,omitempty"`
 	Challenge     string `json:"challenge,omitempty"`
 	Thumbprint    string `json:"thumbprint,omitempty"`
+	// Revocation results.
+	RequestContext string `json:"requestContext,omitempty"`
+	SerialNumber   string `json:"serialNumber,omitempty"`
+	Succeeded      *bool  `json:"succeeded,omitempty"`
+	ErrorCode      int    `json:"errorCode,omitempty"`
+	ErrorMessage   string `json:"errorMessage,omitempty"`
 }
 
 // Mock is an http.Handler serving the mocked Microsoft endpoints.
@@ -72,8 +80,9 @@ type Mock struct {
 	opts Options
 	mux  *http.ServeMux
 
-	mu      sync.Mutex
-	records []Record
+	mu          sync.Mutex
+	records     []Record
+	revocations []PendingRevocation
 }
 
 // New builds the mock, filling unset options with their defaults.
@@ -99,8 +108,13 @@ func New(opts Options) *Mock {
 	m.mux.HandleFunc("POST /intune/ScepActions/validateRequest", m.handleValidate)
 	m.mux.HandleFunc("POST /intune/ScepActions/successNotification", m.handleNotify("success"))
 	m.mux.HandleFunc("POST /intune/ScepActions/failureNotification", m.handleNotify("failure"))
+	m.mux.HandleFunc("POST /pki/CertificateAuthorityRequests/downloadRevocationRequests", m.handleDownloadRevocations)
+	m.mux.HandleFunc("POST /pki/CertificateAuthorityRequests/uploadRevocationResults", m.handleUploadRevocations)
 	m.mux.HandleFunc("GET /_mock/requests", m.handleListRecords)
 	m.mux.HandleFunc("DELETE /_mock/requests", m.handleResetRecords)
+	m.mux.HandleFunc("POST /_mock/revocations", m.handleQueueRevocation)
+	m.mux.HandleFunc("GET /_mock/revocations", m.handleListRevocations)
+	m.mux.HandleFunc("DELETE /_mock/revocations", m.handleResetRevocations)
 	return m
 }
 
@@ -137,6 +151,11 @@ func (m *Mock) Records() []Record {
 func (m *Mock) record(r Record) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordLocked(r)
+}
+
+// recordLocked is record with m.mu held.
+func (m *Mock) recordLocked(r Record) {
 	m.records = append(m.records, r)
 	if over := len(m.records) - m.opts.MaxRecords; over > 0 {
 		m.records = append(m.records[:0:0], m.records[over:]...)
@@ -266,6 +285,7 @@ func (m *Mock) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": []map[string]string{
 		{"providerName": providerName, "uri": m.opts.BaseURL + "/intune"},
+		{"providerName": revocationProviderName, "uri": m.opts.BaseURL + "/pki"},
 	}})
 }
 

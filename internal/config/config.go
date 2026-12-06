@@ -18,6 +18,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
 	"github.com/KerckhoffsLabs/scep-intune/internal/webhook"
 )
 
@@ -117,13 +118,49 @@ type Intune struct {
 	AppID         string `yaml:"app_id"`         // Intune service principal app ID
 }
 
+// StepCA is how the revoke command reaches step-ca and proves itself to it:
+// with a one-time token signed by a JWK provisioner's key.
+type StepCA struct {
+	// URL is step-ca's base URL (https). Its host must be one of step-ca's
+	// dnsNames: the token is for <url>/1.0/revoke.
+	URL string `yaml:"url"`
+	// Root is the PEM root step-ca's TLS certificate chains to.
+	Root string `yaml:"root"`
+	// Provisioner is the JWK provisioner's name.
+	Provisioner string `yaml:"provisioner"`
+	// KeyFile holds the provisioner's encrypted private key (a JWE, as
+	// ca.json's encryptedKey), and PasswordFile the password that decrypts it.
+	KeyFile      string `yaml:"key_file"`
+	PasswordFile string `yaml:"password_file"`
+}
+
+// Revoke configures `scep-intune revoke`, which carries out Intune's
+// certificate revocation requests on step-ca. The bridge ignores it.
+type Revoke struct {
+	// IssuerName is the issuing CA's common name, as the bridge reports it to
+	// Intune: only requests for this CA's certificates are downloaded.
+	IssuerName string `yaml:"issuer_name"`
+	// MaxRequests is the most requests one run handles (1 to 500, default 100).
+	MaxRequests int    `yaml:"max_requests"`
+	StepCA      StepCA `yaml:"stepca"`
+}
+
 // Config is the bridge configuration, loaded from YAML with env overrides.
+// The revoke command reads the same format (LoadRevoke).
 type Config struct {
 	Server  Server  `yaml:"server"`
 	Webhook Webhook `yaml:"webhook"`
 	Logging Logging `yaml:"logging"`
 	Intune  Intune  `yaml:"intune"`
+	Revoke  Revoke  `yaml:"revoke"`
+
+	// forRevoke selects the revoke command's checks: its own settings are
+	// required, the bridge's server and webhook settings are not.
+	forRevoke bool
 }
+
+// DefaultMaxRevocationRequests is the default revoke.max_requests.
+const DefaultMaxRevocationRequests = 100
 
 // Default Microsoft endpoints (commercial cloud).
 const (
@@ -149,11 +186,22 @@ const maxSecretFileBytes = 64 << 10
 // overrides. Unknown keys are an error, so a misspelt setting (for example a
 // secret's key) cannot be silently ignored.
 func Load(path string) (*Config, error) {
+	return load(path, false)
+}
+
+// LoadRevoke reads and validates a config file for the revoke command: the
+// intune, logging and revoke sections. Server and webhook settings are not
+// required.
+func LoadRevoke(path string) (*Config, error) {
+	return load(path, true)
+}
+
+func load(path string, forRevoke bool) (*Config, error) {
 	b, err := os.ReadFile(path) //nolint:gosec // G304: the path is the operator's own -config flag
 	if err != nil {
 		return nil, err
 	}
-	cfg := &Config{}
+	cfg := &Config{forRevoke: forRevoke}
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -216,6 +264,9 @@ func (c *Config) applyDefaults() {
 		if *d.dst == "" {
 			*d.dst = d.val
 		}
+	}
+	if c.Revoke.MaxRequests == 0 {
+		c.Revoke.MaxRequests = DefaultMaxRevocationRequests
 	}
 	if c.Webhook.MaxRequestAge == 0 {
 		c.Webhook.MaxRequestAge = DefaultMaxRequestAge
@@ -369,7 +420,11 @@ func (c *Config) Validate() error {
 		return err
 	}
 
-	for _, check := range []func() error{c.validateAuth, c.validateTLS, c.validateWebhook, c.validateEndpoints} {
+	checks := []func() error{c.validateAuth, c.validateTLS, c.validateWebhook, c.validateEndpoints}
+	if c.forRevoke {
+		checks = []func() error{c.validateAuth, c.validateEndpoints, c.validateRevoke}
+	}
+	for _, check := range checks {
 		if err := check(); err != nil {
 			return err
 		}
@@ -432,13 +487,25 @@ func (c *Config) validateEndpoints() error {
 	return nil
 }
 
+func (c *Config) validateRevoke() error {
+	if n := c.Revoke.MaxRequests; n < 1 || n > intune.MaxRevocationRequests {
+		return fmt.Errorf("config: revoke.max_requests must be between 1 and %d: %d", intune.MaxRevocationRequests, n)
+	}
+	u, err := url.Parse(c.Revoke.StepCA.URL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return errors.New("config: revoke.stepca.url must be an absolute https URL without credentials, query or fragment")
+	}
+	return nil
+}
+
 // missingFields returns the required fields that are empty, sorted.
 func (c *Config) missingFields() []string {
 	// An admin-managed step-ca provisioner has a real per-webhook secret. A
 	// ca.json-managed one cannot store a secret (the field is json:"-") and
 	// signs with an empty key, which anyone can reproduce: allowed only when
 	// the operator says so explicitly, and main warns about it.
-	secretsRequired := !c.Webhook.AllowUnsigned
+	secretsRequired := !c.Webhook.AllowUnsigned && !c.forRevoke
+	r := c.Revoke
 	var missing []string
 	for _, f := range []struct {
 		name, val string
@@ -452,6 +519,12 @@ func (c *Config) missingFields() []string {
 		{"server.tls.key", c.Server.TLS.Key, c.Server.TLS.Enabled},
 		{keyValidateSecret, c.Webhook.ValidateSecret, secretsRequired},
 		{keyNotifySecret, c.Webhook.NotifySecret, secretsRequired},
+		{"revoke.issuer_name", r.IssuerName, c.forRevoke},
+		{"revoke.stepca.url", r.StepCA.URL, c.forRevoke},
+		{"revoke.stepca.root", r.StepCA.Root, c.forRevoke},
+		{"revoke.stepca.provisioner", r.StepCA.Provisioner, c.forRevoke},
+		{"revoke.stepca.key_file", r.StepCA.KeyFile, c.forRevoke},
+		{"revoke.stepca.password_file", r.StepCA.PasswordFile, c.forRevoke},
 	} {
 		if f.required && f.val == "" {
 			missing = append(missing, f.name)

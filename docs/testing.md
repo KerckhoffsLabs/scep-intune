@@ -19,7 +19,9 @@ CI runs `go test -race -vet=all ./...` and golangci-lint.
 | `GET /v1.0/servicePrincipals/appId={app}/endpoints` | Graph service discovery (points at the mock itself) |
 | `POST /intune/ScepActions/validateRequest` | Intune challenge validation |
 | `POST /intune/ScepActions/successNotification`, `.../failureNotification` | Intune issuance notifications |
+| `POST /pki/CertificateAuthorityRequests/downloadRevocationRequests`, `.../uploadRevocationResults` | Intune revocation requests and results (`scep-intune revoke`) |
 | `GET /_mock/requests`, `DELETE /_mock/requests` | Read and reset what the mock received |
+| `POST /_mock/revocations`, `GET`, `DELETE` | Queue a revocation request (`{"serialNumber": "...", "issuerName": "..."}`), list and clear the queue |
 | `GET /healthz` | Liveness |
 
 **For tests and local development only.** Never point a production bridge at it.
@@ -29,7 +31,8 @@ It checks what Microsoft would check:
 - the token endpoint only issues tokens for its two resources (the Graph and
   Intune scopes), and refuses any other with `invalid_resource`, as Entra does;
 - each API requires a token for its own scope: Graph for discovery, Intune for
-  `ScepActions`;
+  `ScepActions` and the revocation API, which also requires its API version
+  (`5019-05-05`);
 - discovery only answers for the configured app ID.
 
 A misconfigured `graph_url` or `resource_url` therefore fails at sign-in, as it
@@ -44,6 +47,12 @@ would against Microsoft.
 | `error-...` | HTTP 503 | HTTP 502, so step-ca fails and a device retries |
 | none | rejection (`ChallengeDecodingError`) | `allow: false` |
 | anything else | `Success` | `allow: true` |
+
+**Revocation requests are queued by the test.** A download returns the queued
+requests, filtered by `issuerName` (case-insensitive) when the command sends
+one. A request leaves the queue once it gets a final result (succeeded, or an
+error code below 4100); with a retryable code it stays, as Intune sends it
+again. Every result is recorded in `/_mock/requests` as `kind: revocation`.
 
 ### Running it
 

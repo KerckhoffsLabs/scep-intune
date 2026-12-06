@@ -7,6 +7,9 @@
 #                            ▼
 #                         bridge ──HTTPS──▶ intune-mock (Entra, Graph, Intune)
 #
+#   scep-intune revoke ──HTTPS──▶ intune-mock (revocation requests)
+#            └──────────HTTPS──▶ step-ca /1.0/revoke (JWK provisioner "intune-revoke")
+#
 # Everything runs as local processes on 127.0.0.1; all state lives in
 # test/e2e/.work and is recreated on each run.
 set -euo pipefail
@@ -298,5 +301,80 @@ for _ in $(seq 1 25); do records | jq -e 'map(select(.kind=="success")) | length
 records | jq -e --arg c "$c" '.[0].kind == "validate" and .[0].challenge == $c and .[1].kind == "success"' >/dev/null ||
   fail "unexpected mock records with workload identity: $(records)"
 echo "issued and reported using the federated token"
+
+log "Case 6: Intune revocation requests → revoked on step-ca by \`scep-intune revoke\`"
+# A JWK provisioner of its own, whose certificate template always fails: its
+# key can sign revocation tokens but never get a certificate issued.
+printf 'e2e-revoke-password' >revoke.pass
+echo '{{ fail "intune-revoke only revokes certificates" }}' >revoke-deny.tpl
+step ca provisioner add intune-revoke --type JWK --create --password-file revoke.pass \
+  --x509-template revoke-deny.tpl "${ADMIN[@]}" >/dev/null
+step ca provisioner list | jq -r '.[] | select(.name == "intune-revoke") | .encryptedKey' >revoke.key
+[[ -s revoke.key && "$(cat revoke.key)" != null ]] || fail "could not read intune-revoke's encrypted key"
+if step ca certificate denied denied.crt denied.key --provisioner intune-revoke \
+  --provisioner-password-file revoke.pass --force >deny.log 2>&1; then
+  fail "the intune-revoke provisioner issued a certificate"
+fi
+grep -q "only revokes certificates" deny.log || fail "issuance failed, but not by the template: $(cat deny.log)"
+echo "intune-revoke can't issue: its template fails"
+
+cat >revoke.yaml <<YAML
+logging: {format: text, level: debug}
+intune: {tenant_id: e2e-tenant, client_id: e2e-client, client_secret: e2e-secret}
+revoke:
+  issuer_name: "E2E Intermediate CA"
+  stepca:
+    url: "https://$CA_HTTPS"
+    root: "$STATE/root_ca.crt"
+    provisioner: intune-revoke
+    key_file: "$STATE/revoke.key"
+    password_file: "$STATE/revoke.pass"
+YAML
+REVOCATIONS="https://$MOCK/_mock/revocations"
+queue_revocation() { # queue_revocation <serial> <issuer>: prints the request context
+  jq -cn --arg s "$1" --arg i "$2" '{serialNumber: $s, issuerName: $i}' |
+    curl -fsS --cacert root_ca.crt -X POST -H 'Content-Type: application/json' --data-binary @- "$REVOCATIONS" |
+    jq -r .requestContext
+}
+run_revoke() { # run_revoke: runs one batch; returns its exit status, log in revoke.log
+  env SSL_CERT_FILE="$STATE/root_ca.crt" INTUNE_AUTHORITY_HOST="https://$MOCK/" INTUNE_GRAPH_URL="https://$MOCK/" \
+    timeout 60 scep-intune revoke -config revoke.yaml >revoke.log 2>&1
+}
+
+restart_mock # back to client secrets (Case 5 pinned a federated assertion)
+reset_records
+serial="$(step certificate inspect ok.crt --format json | jq -r .serial_number)"
+other="$(queue_revocation 1234567 "Contoso Issuing CA")"
+ctx="$(queue_revocation "$serial" "E2E Intermediate CA")"
+run_revoke || { cat revoke.log; fail "scep-intune revoke failed"; }
+records | jq -e --arg c "$ctx" --arg s "$serial" '
+  length == 1 and .[0].kind == "revocation" and .[0].requestContext == $c and
+  .[0].serialNumber == $s and .[0].succeeded == true' >/dev/null ||
+  fail "unexpected revocation records: $(records)"
+# Another CA's request is not downloaded (issuer filter) and stays queued.
+curl -fsS --cacert root_ca.crt "$REVOCATIONS" | jq -e --arg o "$other" 'length == 1 and .[0].requestContext == $o' >/dev/null ||
+  fail "unexpected pending revocations: $(curl -fsS --cacert root_ca.crt "$REVOCATIONS")"
+# step-ca now refuses to renew the certificate; it tells the client only
+# "unauthorized", and its own log why.
+ca_mark="$(wc -l <"$STATE/step-ca.log")"
+if step ca renew ok.crt ok/ok.key --force >renew.log 2>&1; then fail "step-ca renewed the revoked certificate"; fi
+tail -n "+$((ca_mark + 1))" "$STATE/step-ca.log" | grep -q "certificate has been revoked" ||
+  fail "renewal failed, but not as revoked: $(cat renew.log)"
+echo "revoked serial $serial and reported it to Intune; step-ca refuses to renew it"
+
+# Intune sends a request again after a lost upload: step-ca answers "already
+# revoked", reported as success. A serial that isn't one is a final failure,
+# and the run exits 1.
+reset_records
+again="$(queue_revocation "$serial" "E2E Intermediate CA")"
+bad="$(queue_revocation "not-a-serial" "E2E Intermediate CA")"
+if run_revoke; then cat revoke.log; fail "scep-intune revoke exited 0 with a failed request"; fi
+records | jq -e --arg a "$again" --arg b "$bad" '
+  length == 2 and
+  (map(select(.requestContext == $a))[0] | .succeeded == true) and
+  (map(select(.requestContext == $b))[0] | .succeeded == false and .errorCode == 4002)' >/dev/null ||
+  fail "unexpected revocation records: $(records)"
+grep -q "certificate already revoked" revoke.log || fail "the second revocation wasn't seen as already revoked: $(cat revoke.log)"
+echo "already revoked: reported as success; invalid serial: reported as failed (4002), exit 1"
 
 printf '\nE2E PASS\n'

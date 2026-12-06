@@ -1,6 +1,7 @@
 // Command scep-intune is a webhook bridge: it lets a vanilla step-ca SCEP
 // provisioner validate enrollments against Microsoft Intune and report issuance
-// results, via step-ca's SCEPCHALLENGE and NOTIFYING webhooks.
+// results, via step-ca's SCEPCHALLENGE and NOTIFYING webhooks. Its revoke
+// command carries out, on step-ca, the certificate revocations Intune requests.
 package main
 
 import (
@@ -8,6 +9,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -39,8 +41,15 @@ func main() {
 // without the program name; stdout receives the bootstrap log and stderr the
 // usage text.
 func run(parent context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "revoke" {
+		return runRevoke(parent, args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("scep-intune", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		_, _ = fmt.Fprint(stderr, usage)
+		fs.PrintDefaults()
+	}
 	cfgPath := fs.String("config", "config.yaml", "path to YAML config")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

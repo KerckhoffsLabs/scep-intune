@@ -64,6 +64,14 @@ the binary fails to start in such images.
 step-ca requires the webhook URL to be **HTTPS** — enable `server.tls` or put a
 TLS-terminating reverse proxy in front of the bridge.
 
+## Revocation
+
+When Intune asks for a certificate to be revoked (a device retired or wiped, a
+profile removed), `scep-intune revoke` carries it out on step-ca and reports the
+result to Intune. It is the same binary, run on a schedule (a CronJob), and it
+uses a step-ca JWK provisioner that can revoke but not issue:
+[docs/revocation.md](docs/revocation.md).
+
 ## Configuration
 
 Copy [`config.example.yaml`](config.example.yaml); provide secrets via the
@@ -72,7 +80,7 @@ environment. Full reference: [docs/configuration.md](docs/configuration.md).
 ## Testing without Microsoft
 
 A mock of the Microsoft side (`cmd/intune-mock`) and a full SCEP end-to-end test
-(`make e2e`: step-ca → bridge → mock, no tenant) are described in
+(`make e2e`: step-ca → bridge → mock, no tenant, revocation included) are described in
 [docs/testing.md](docs/testing.md).
 
 ## Wiring step-ca + Intune
