@@ -12,8 +12,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
-	"github.com/KerckhoffsLabs/scep-intune/internal/stepca"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/stepca"
 )
 
 // reason is the revocation's text in step-ca's database and logs.

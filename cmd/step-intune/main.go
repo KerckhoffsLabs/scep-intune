@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/config"
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
-	"github.com/KerckhoffsLabs/scep-intune/internal/tlsconf"
-	"github.com/KerckhoffsLabs/scep-intune/internal/webhook"
+	"github.com/KerckhoffsLabs/step-intune/internal/config"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/tlsconf"
+	"github.com/KerckhoffsLabs/step-intune/internal/webhook"
 )
 
 // certReloadInterval is how often the TLS certificate files are checked for

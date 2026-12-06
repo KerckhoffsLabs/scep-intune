@@ -101,7 +101,7 @@ its key can't sign SSH certificates either.
 intune:                      # the bridge's settings (configuration.md)
   tenant_id: ""
   client_id: ""
-  client_secret_file: /etc/scep-intune/entra/client-secret   # or auth: workload_identity
+  client_secret_file: /etc/step-intune/entra/client-secret   # or auth: workload_identity
 logging:
   format: json
 revoke:
@@ -111,10 +111,10 @@ revoke:
   max_requests: 100          # per run, 1 to 500
   stepca:
     url: "https://step-ca.step-ca.svc"         # its host must be one of step-ca's dnsNames
-    root: /etc/scep-intune/stepca/root_ca.crt   # the root step-ca's TLS certificate chains to
+    root: /etc/step-intune/stepca/root_ca.crt   # the root step-ca's TLS certificate chains to
     provisioner: intune-revoke
-    key_file: /etc/scep-intune/revoke/key           # ca.json's encryptedKey (a JWE)
-    password_file: /etc/scep-intune/revoke/password
+    key_file: /etc/step-intune/revoke/key           # ca.json's encryptedKey (a JWE)
+    password_file: /etc/step-intune/revoke/password
 ```
 
 The bridge accepts the same file and ignores `revoke:`; the revoke command needs
@@ -128,7 +128,7 @@ certificate carries.
 ## 3. Running it
 
 ```sh
-step-intune revoke --config /etc/scep-intune/revoke.yaml
+step-intune revoke --config /etc/step-intune/revoke.yaml
 ```
 
 As a Kubernetes CronJob, next to the bridge, with the same Entra credential
@@ -138,7 +138,7 @@ As a Kubernetes CronJob, next to the bridge, with the same Entra credential
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: scep-intune-revoke
+  name: step-intune-revoke
 spec:
   schedule: "*/15 * * * *"
   concurrencyPolicy: Forbid     # one batch at a time
@@ -153,18 +153,18 @@ spec:
           securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
           containers:
             - name: revoke
-              image: <your-registry>/scep-intune:<version>@sha256:<digest>   # the bridge's image
-              args: [revoke, --config, /etc/scep-intune/revoke.yaml]
+              image: <your-registry>/step-intune:<version>@sha256:<digest>   # the bridge's image
+              args: [revoke, --config, /etc/step-intune/revoke.yaml]
               securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
               volumeMounts:
-                - {name: config, mountPath: /etc/scep-intune/revoke.yaml, subPath: revoke.yaml, readOnly: true}
-                - {name: entra, mountPath: /etc/scep-intune/entra, readOnly: true}
-                - {name: revoke-key, mountPath: /etc/scep-intune/revoke, readOnly: true}
-                - {name: stepca-root, mountPath: /etc/scep-intune/stepca, readOnly: true}
+                - {name: config, mountPath: /etc/step-intune/revoke.yaml, subPath: revoke.yaml, readOnly: true}
+                - {name: entra, mountPath: /etc/step-intune/entra, readOnly: true}
+                - {name: revoke-key, mountPath: /etc/step-intune/revoke, readOnly: true}
+                - {name: stepca-root, mountPath: /etc/step-intune/stepca, readOnly: true}
           volumes:
-            - {name: config, configMap: {name: scep-intune-revoke}}
-            - {name: entra, secret: {secretName: scep-intune-entra}}
-            - {name: revoke-key, secret: {secretName: scep-intune-revoke-key}}   # key, password
+            - {name: config, configMap: {name: step-intune-revoke}}
+            - {name: entra, secret: {secretName: step-intune-entra}}
+            - {name: revoke-key, secret: {secretName: step-intune-revoke-key}}   # key, password
             - {name: stepca-root, configMap: {name: step-ca-root}}               # root_ca.crt
 ```
 

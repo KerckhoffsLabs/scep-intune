@@ -24,4 +24,4 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/KerckhoffsLabs/scep-intune
+        - github.com/KerckhoffsLabs/step-intune

@@ -9,8 +9,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
-	"github.com/KerckhoffsLabs/scep-intune/internal/stepca"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/stepca"
 )
 
 type fakeIntune struct {

@@ -1,4 +1,4 @@
-module github.com/KerckhoffsLabs/scep-intune
+module github.com/KerckhoffsLabs/step-intune
 
 go 1.27.4
 

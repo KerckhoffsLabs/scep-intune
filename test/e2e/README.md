@@ -6,7 +6,7 @@
 scepclient ──HTTP──▶ step-ca (SCEP provisioner "intune")
                         │ SCEPCHALLENGE / NOTIFYING webhooks (HTTPS)
                         ▼
-                     scep-intune ──HTTPS──▶ intune-mock (Entra, Graph, Intune)
+                     step-intune ──HTTPS──▶ intune-mock (Entra, Graph, Intune)
 
 step-intune revoke ──HTTPS──▶ intune-mock (revocation requests)
          └──────────HTTPS──▶ step-ca /1.0/revoke (JWK provisioner "intune-revoke")

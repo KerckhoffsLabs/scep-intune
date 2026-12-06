@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
 )
 
 type fakeIntune struct {

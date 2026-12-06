@@ -16,10 +16,10 @@ revoke:
   issuer_name: "Example Intermediate CA"
   stepca:
     url: "https://step-ca.step-ca.svc"
-    root: "/etc/scep-intune/stepca/root_ca.crt"
+    root: "/etc/step-intune/stepca/root_ca.crt"
     provisioner: "intune-revoke"
-    key_file: "/etc/scep-intune/revoke/key"
-    password_file: "/etc/scep-intune/revoke/password"
+    key_file: "/etc/step-intune/revoke/key"
+    password_file: "/etc/step-intune/revoke/password"
 `
 
 // writeRevokeConfig writes body without supplying webhook secrets: the revoke
@@ -43,8 +43,8 @@ func TestLoadRevoke(t *testing.T) {
 		t.Errorf("revoke = %+v", r)
 	}
 	s := r.StepCA
-	if s.URL != "https://step-ca.step-ca.svc" || s.Root != "/etc/scep-intune/stepca/root_ca.crt" || s.Provisioner != "intune-revoke" ||
-		s.KeyFile != "/etc/scep-intune/revoke/key" || s.PasswordFile != "/etc/scep-intune/revoke/password" {
+	if s.URL != "https://step-ca.step-ca.svc" || s.Root != "/etc/step-intune/stepca/root_ca.crt" || s.Provisioner != "intune-revoke" ||
+		s.KeyFile != "/etc/step-intune/revoke/key" || s.PasswordFile != "/etc/step-intune/revoke/password" {
 		t.Errorf("stepca = %+v", s)
 	}
 	// The shared settings get their defaults as for the bridge.

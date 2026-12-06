@@ -8,10 +8,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/config"
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
-	revocation "github.com/KerckhoffsLabs/scep-intune/internal/revoke"
-	"github.com/KerckhoffsLabs/scep-intune/internal/stepca"
+	"github.com/KerckhoffsLabs/step-intune/internal/config"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
+	revocation "github.com/KerckhoffsLabs/step-intune/internal/revoke"
+	"github.com/KerckhoffsLabs/step-intune/internal/stepca"
 )
 
 // revoke carries out one batch of Intune's revocation requests on step-ca,

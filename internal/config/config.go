@@ -18,8 +18,8 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
-	"github.com/KerckhoffsLabs/scep-intune/internal/webhook"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/webhook"
 )
 
 // Logging configures where and how the server emits logs.

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
 )
 
 const intuneToken = "mock.https://api.manage.microsoft.com/.default" //nolint:gosec // G101: the mock's fake token format, not a credential

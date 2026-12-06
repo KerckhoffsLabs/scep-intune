@@ -1,4 +1,4 @@
-# scep-intune — Microsoft Intune SCEP webhook bridge.
+# step-intune — Microsoft Intune SCEP webhook bridge.
 #
 # Validates step-ca SCEP enrollments against Intune and reports issuance results,
 # via step-ca's SCEPCHALLENGE (-> /validate) and NOTIFYING (-> /notify) webhooks.
