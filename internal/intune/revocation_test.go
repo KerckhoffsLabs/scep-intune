@@ -130,11 +130,45 @@ func TestUploadRevocationResults(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reply %s: %v", reply, err)
 		}
-		want := `{"results":[{"requestContext":"ctx-1","succeeded":true,"errorCode":0,"errorMessage":""},` +
-			`{"requestContext":"ctx-2","succeeded":false,"errorCode":4002,"errorMessage":"bad serial"}]}`
+		// Intune reads errorCode as an enum member's name: a number gets HTTP 400.
+		want := `{"results":[{"requestContext":"ctx-1","succeeded":true,"errorCode":"None","errorMessage":""},` +
+			`{"requestContext":"ctx-2","succeeded":false,"errorCode":"ParameterDataInvalidError","errorMessage":"bad serial"}]}`
 		if string(srv.uploadBody) != want {
 			t.Errorf("body = %s\nwant   %s", srv.uploadBody, want)
 		}
+	}
+}
+
+func TestErrorCodeJSON(t *testing.T) {
+	for code, want := range map[ErrorCode]string{
+		ErrorCodeNone:                 `"None"`,
+		ErrorCodeNonRetryable:         `"NonRetryableServiceException"`,
+		ErrorCodeParameterDataInvalid: `"ParameterDataInvalidError"`,
+		ErrorCodeCertificateNotFound:  `"CertificateNotFoundError"`,
+		ErrorCodeNotSupported:         `"NotSupportedError"`,
+		ErrorCodeRetryable:            `"RetryableServiceException"`,
+		ErrorCodeServiceUnavailable:   `"ServiceUnavailableException"`,
+		ErrorCodeAuthentication:       `"AuthenticationException"`,
+	} {
+		b, err := json.Marshal(code)
+		if err != nil || string(b) != want {
+			t.Errorf("%d = %s, %v; want %s", int(code), b, err, want)
+		}
+	}
+	if b, err := json.Marshal(ErrorCode(1234)); err == nil {
+		t.Errorf("unknown code = %s, want an error", b)
+	}
+}
+
+func TestUploadRevocationResultsUnknownErrorCode(t *testing.T) {
+	srv := newRevocationServer(t, "", `{"value":true}`)
+	c := newTestClient(srv.Server)
+	err := c.UploadRevocationResults(context.Background(), []RevocationResult{{RequestContext: "ctx", ErrorCode: 1234}})
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if srv.uploadBody != nil {
+		t.Errorf("uploaded %s", srv.uploadBody)
 	}
 }
 

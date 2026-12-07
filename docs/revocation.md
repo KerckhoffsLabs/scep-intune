@@ -37,8 +37,18 @@ These are the calls of Microsoft's own client
 | `CertificateAuthorityRequests/downloadRevocationRequests` | `{"downloadParameters": {"maxRequests": 1-500, "issuerName": "..."}}` | `{"value": [{"requestContext", "serialNumber", "issuerName", "caConfiguration"}]}` |
 | `CertificateAuthorityRequests/uploadRevocationResults` | `{"results": [{"requestContext", "succeeded", "errorCode", "errorMessage"}]}` | `{"value": true}` |
 
-Only the mock has exercised this command: it has not yet run against a real
-tenant. Check the first runs' logs (see [Checking it works](#checking-it-works)).
+`errorCode` is the name of a member of Microsoft's `CARequestErrorCode` enum
+(`"None"`, `"ParameterDataInvalidError"`, ...), as their C# client sends it:
+Intune refuses a number with HTTP 400 (`Cannot read the value '0' as a quoted
+JSON string value`).
+
+After each download, Intune sends no revocation request for 60 minutes
+(Microsoft's [API reference](https://learn.microsoft.com/en-us/intune/intune-service/protect/scep-libraries-apis)):
+a request one run downloads but fails to answer comes back an hour later.
+
+Tested against a real tenant with a Windows device: retiring it in Intune
+queued the revocation request within two minutes. Removing the SCEP profile's
+assignment queued none in the nine minutes we waited.
 
 ## What it reports
 

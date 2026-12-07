@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -17,6 +18,16 @@ const (
 	revocationAPIVersion   = "5019-05-05"
 	maxRevocationRequests  = 500
 )
+
+// revocationErrorCodes maps the members of Intune's CARequestErrorCode enum,
+// the only errorCode values an upload may carry, to their numbers.
+var revocationErrorCodes = map[string]int{
+	"None": 0, "NonRetryableServiceException": 4000, "DataSerializationError": 4001,
+	"ParameterDataInvalidError": 4002, "CryptographyError": 4003, "CertificateNotFoundError": 4004,
+	"ConflictError": 4005, "NotSupportedError": 4006, "PayloadTooLargeError": 4007,
+	"RetryableServiceException": 4100, "ServiceUnavailableException": 4101,
+	"ServiceTooBusyException": 4102, "AuthenticationException": 4103,
+}
 
 // PendingRevocation is a queued revocation request.
 type PendingRevocation struct {
@@ -97,12 +108,22 @@ func (m *Mock) handleUploadRevocations(w http.ResponseWriter, r *http.Request) {
 		Results []struct {
 			RequestContext string `json:"requestContext"`
 			Succeeded      bool   `json:"succeeded"`
-			ErrorCode      int    `json:"errorCode"`
+			ErrorCode      string `json:"errorCode"`
 			ErrorMessage   string `json:"errorMessage"`
 		} `json:"results"`
 	}
+	// Like Intune, a number as errorCode is a 400: it must be a member's name.
 	if !decodeJSON(w, r, &body) {
 		return
+	}
+	codes := make([]int, len(body.Results))
+	for i, res := range body.Results {
+		code, ok := revocationErrorCodes[res.ErrorCode]
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mock: unknown errorCode " + strconv.Quote(res.ErrorCode)})
+			return
+		}
+		codes[i] = code
 	}
 	if len(body.Results) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mock: no results"})
@@ -122,13 +143,13 @@ func (m *Mock) handleUploadRevocations(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	done := map[string]bool{}
-	for _, res := range body.Results {
+	for i, res := range body.Results {
 		succeeded := res.Succeeded
 		m.recordLocked(Record{
 			Kind: "revocation", RequestContext: res.RequestContext, SerialNumber: m.revocations[index[res.RequestContext]].SerialNumber,
-			Succeeded: &succeeded, ErrorCode: res.ErrorCode, ErrorMessage: res.ErrorMessage,
+			Succeeded: &succeeded, ErrorCode: codes[i], ErrorMessage: res.ErrorMessage,
 		})
-		if res.Succeeded || res.ErrorCode < 4100 {
+		if res.Succeeded || codes[i] < 4100 {
 			done[res.RequestContext] = true
 		}
 	}

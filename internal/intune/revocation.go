@@ -42,6 +42,34 @@ const (
 // Retryable reports whether Intune sends a request with this code again.
 func (c ErrorCode) Retryable() bool { return c >= ErrorCodeRetryable }
 
+// errorCodeNames are the members of Microsoft's CARequestErrorCode enum.
+var errorCodeNames = map[ErrorCode]string{
+	ErrorCodeNone:                 "None",
+	ErrorCodeNonRetryable:         "NonRetryableServiceException",
+	4001:                          "DataSerializationError",
+	ErrorCodeParameterDataInvalid: "ParameterDataInvalidError",
+	4003:                          "CryptographyError",
+	ErrorCodeCertificateNotFound:  "CertificateNotFoundError",
+	4005:                          "ConflictError",
+	ErrorCodeNotSupported:         "NotSupportedError",
+	4007:                          "PayloadTooLargeError",
+	ErrorCodeRetryable:            "RetryableServiceException",
+	ErrorCodeServiceUnavailable:   "ServiceUnavailableException",
+	4102:                          "ServiceTooBusyException",
+	ErrorCodeAuthentication:       "AuthenticationException",
+}
+
+// MarshalJSON writes the code as its enum member's name, as Microsoft's C#
+// client does: Intune refuses a number with HTTP 400 ("Cannot read the value
+// '0' as a quoted JSON string value").
+func (c ErrorCode) MarshalJSON() ([]byte, error) {
+	name, ok := errorCodeNames[c]
+	if !ok {
+		return nil, fmt.Errorf("intune: unknown revocation error code %d", int(c))
+	}
+	return json.Marshal(name)
+}
+
 // RevocationRequest is one certificate Intune asks the CA to revoke.
 type RevocationRequest struct {
 	RequestContext  string `json:"requestContext"`
