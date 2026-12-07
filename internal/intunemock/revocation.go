@@ -3,6 +3,8 @@ package intunemock
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -17,6 +19,33 @@ const (
 	revocationAPIVersion   = "5019-05-05"
 	maxRevocationRequests  = 500
 )
+
+// revocationErrorCodes maps the members of Intune's CARequestErrorCode enum,
+// the only errorCode values an upload may carry, to their numbers.
+var revocationErrorCodes = map[string]int{
+	"None": 0, "NonRetryableServiceException": 4000, "DataSerializationError": 4001,
+	"ParameterDataInvalidError": 4002, "CryptographyError": 4003, "CertificateNotFoundError": 4004,
+	"ConflictError": 4005, "NotSupportedError": 4006, "PayloadTooLargeError": 4007,
+	"RetryableServiceException": 4100, "ServiceUnavailableException": 4101,
+	"ServiceTooBusyException": 4102, "AuthenticationException": 4103,
+}
+
+// revocationErrorCode is an uploaded errorCode. Like Intune, it decodes only
+// from a member's name: a number fails, and the upload gets a 400.
+type revocationErrorCode int
+
+func (c *revocationErrorCode) UnmarshalJSON(b []byte) error {
+	var name string
+	if err := json.Unmarshal(b, &name); err != nil {
+		return fmt.Errorf("mock: errorCode must be a CARequestErrorCode member's name, not %s", b)
+	}
+	code, ok := revocationErrorCodes[name]
+	if !ok {
+		return fmt.Errorf("mock: unknown errorCode %q", name)
+	}
+	*c = revocationErrorCode(code)
+	return nil
+}
 
 // PendingRevocation is a queued revocation request.
 type PendingRevocation struct {
@@ -95,10 +124,10 @@ func (m *Mock) handleUploadRevocations(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Results []struct {
-			RequestContext string `json:"requestContext"`
-			Succeeded      bool   `json:"succeeded"`
-			ErrorCode      int    `json:"errorCode"`
-			ErrorMessage   string `json:"errorMessage"`
+			RequestContext string              `json:"requestContext"`
+			Succeeded      bool                `json:"succeeded"`
+			ErrorCode      revocationErrorCode `json:"errorCode"`
+			ErrorMessage   string              `json:"errorMessage"`
 		} `json:"results"`
 	}
 	if !decodeJSON(w, r, &body) {
@@ -126,7 +155,7 @@ func (m *Mock) handleUploadRevocations(w http.ResponseWriter, r *http.Request) {
 		succeeded := res.Succeeded
 		m.recordLocked(Record{
 			Kind: "revocation", RequestContext: res.RequestContext, SerialNumber: m.revocations[index[res.RequestContext]].SerialNumber,
-			Succeeded: &succeeded, ErrorCode: res.ErrorCode, ErrorMessage: res.ErrorMessage,
+			Succeeded: &succeeded, ErrorCode: int(res.ErrorCode), ErrorMessage: res.ErrorMessage,
 		})
 		if res.Succeeded || res.ErrorCode < 4100 {
 			done[res.RequestContext] = true

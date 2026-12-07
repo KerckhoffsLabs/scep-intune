@@ -130,7 +130,7 @@ func TestQueueRevocationOverHTTP(t *testing.T) {
 // The revocation endpoints check what Intune does: the Intune token, the API
 // version, and maxRequests.
 func TestRevocationEndpointsCheckRequests(t *testing.T) {
-	srv, _ := newTestMock(t, Options{})
+	srv, m := newTestMock(t, Options{})
 	download := srv.URL + "/pki/CertificateAuthorityRequests/downloadRevocationRequests"
 	post := func(url, token, version, body string) int {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader([]byte(body)))
@@ -166,5 +166,16 @@ func TestRevocationEndpointsCheckRequests(t *testing.T) {
 	}
 	if code := post(upload, intuneToken, "5019-05-05", `{"results":[{"requestContext":"unknown","succeeded":true}]}`); code != http.StatusBadRequest {
 		t.Errorf("unknown request context = %d, want 400", code)
+	}
+	// Intune reads errorCode as the name of a CARequestErrorCode member.
+	rc := m.QueueRevocation("9", "")
+	for _, code := range []string{`0`, `4002`, `"Bogus"`} {
+		body := `{"results":[{"requestContext":"` + rc + `","succeeded":false,"errorCode":` + code + `}]}`
+		if got := post(upload, intuneToken, "5019-05-05", body); got != http.StatusBadRequest {
+			t.Errorf("errorCode %s = %d, want 400", code, got)
+		}
+	}
+	if code := post(upload, intuneToken, "5019-05-05", `{"results":[{"requestContext":"`+rc+`","succeeded":true,"errorCode":"None"}]}`); code != http.StatusOK {
+		t.Errorf("errorCode \"None\" = %d, want 200", code)
 	}
 }
