@@ -111,7 +111,8 @@ func TestDiscoveryRequiresGraphScope(t *testing.T) {
 	if err := json.Unmarshal(b, &disc); err != nil {
 		t.Fatal(err)
 	}
-	if len(disc.Value) != 1 || disc.Value[0].ProviderName != "ScepRequestValidationFEService" || disc.Value[0].URI != srv.URL+"/intune" {
+	if len(disc.Value) != 2 || disc.Value[0].ProviderName != "ScepRequestValidationFEService" || disc.Value[0].URI != srv.URL+"/intune" ||
+		disc.Value[1].ProviderName != "PkiConnectorFEService" || disc.Value[1].URI != srv.URL+"/pki" {
 		t.Fatalf("discovery = %s", b)
 	}
 	if code, _ := do(t, http.MethodGet, path, intune, nil, ""); code != http.StatusUnauthorized {

@@ -56,16 +56,17 @@ type Endpoints struct {
 	AppID       string // Intune service principal app ID
 }
 
-// Client calls Microsoft Graph (service discovery) and the Intune SCEP
-// validation API on behalf of the webhook handler.
+// Client calls Microsoft Graph (service discovery) and the Intune services: the
+// SCEP validation API for the webhook handler, and the CA revocation API for
+// the revoke command.
 type Client struct {
 	http       *http.Client
 	tokens     tokenSource
 	callerInfo string
 	ep         Endpoints
 
-	mu      sync.Mutex
-	baseURI string // discovered ScepRequestValidationFEService URI
+	mu       sync.Mutex
+	services map[string]string // discovered service URI, by provider name
 }
 
 // New returns a Client that authenticates with tokens, identifies itself to
@@ -79,13 +80,15 @@ func New(tokens tokenSource, callerInfo string, ep Endpoints) *Client {
 		tokens:     tokens,
 		callerInfo: callerInfo,
 		ep:         ep,
+		services:   map[string]string{},
 	}
 }
 
-func (c *Client) discover(ctx context.Context) (string, error) {
+// discover returns the URI of the Intune service named service (a Graph
+// endpoint providerName), looking it up once and caching it.
+func (c *Client) discover(ctx context.Context, service string) (string, error) {
 	c.mu.Lock()
-	if c.baseURI != "" {
-		uri := c.baseURI
+	if uri := c.services[service]; uri != "" {
 		c.mu.Unlock()
 		return uri, nil
 	}
@@ -116,22 +119,22 @@ func (c *Client) discover(ctx context.Context) (string, error) {
 		return "", err
 	}
 	for _, e := range disc.Value {
-		if e.ProviderName == validationServiceName {
-			if err := c.checkServiceURI(e.URI); err != nil {
+		if e.ProviderName == service {
+			if err := c.checkServiceURI(service, e.URI); err != nil {
 				return "", err
 			}
 			c.mu.Lock()
 			// Re-check under the lock: a concurrent discover may have
 			// already stored a URI while we were doing the HTTP call.
-			if c.baseURI == "" {
-				c.baseURI = e.URI
+			if c.services[service] == "" {
+				c.services[service] = e.URI
 			}
-			uri := c.baseURI
+			uri := c.services[service]
 			c.mu.Unlock()
 			return uri, nil
 		}
 	}
-	return "", fmt.Errorf("intune: %s endpoint not found in discovery", validationServiceName)
+	return "", fmt.Errorf("intune: %s endpoint not found in discovery", service)
 }
 
 // checkServiceURI refuses a discovered service address the bridge must not send
@@ -139,10 +142,10 @@ func (c *Client) discover(ctx context.Context) (string, error) {
 // fragment (paths are appended to it), and https whenever the Graph URL is
 // (always in production, where config only accepts https; tests may run Graph
 // over plain http).
-func (c *Client) checkServiceURI(uri string) error {
+func (c *Client) checkServiceURI(service, uri string) error {
 	u, err := url.Parse(uri)
 	if err != nil {
-		return fmt.Errorf("intune: discovery returned an invalid %s URI", validationServiceName)
+		return fmt.Errorf("intune: discovery returned an invalid %s URI", service)
 	}
 	// A bare "?" or "#" leaves Query and Fragment empty but would still turn
 	// the appended path into a query or fragment: refuse the characters.
@@ -150,16 +153,23 @@ func (c *Client) checkServiceURI(uri string) error {
 		// Name only scheme, host and path: userinfo, query and fragment may
 		// carry credentials (url.Redacted hides only a password).
 		safe := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
-		return fmt.Errorf("intune: discovery returned an invalid %s URI %q", validationServiceName, safe.String())
+		return fmt.Errorf("intune: discovery returned an invalid %s URI %q", service, safe.String())
 	}
 	if strings.HasPrefix(c.ep.GraphURL, "https://") && u.Scheme != "https" {
-		return fmt.Errorf("intune: discovery returned a non-https %s URI %q", validationServiceName, uri)
+		return fmt.Errorf("intune: discovery returned a non-https %s URI %q", service, uri)
 	}
 	return nil
 }
 
+// post sends payload to path on the SCEP validation service.
 func (c *Client) post(ctx context.Context, path string, payload any) ([]byte, int, error) {
-	base, err := c.discover(ctx)
+	return c.postTo(ctx, validationServiceName, apiVersion, path, payload)
+}
+
+// postTo sends payload to path on the Intune service named service, with the
+// Intune token and that service's API version. A non-2xx reply is an error.
+func (c *Client) postTo(ctx context.Context, service, version, path string, payload any) ([]byte, int, error) {
+	base, err := c.discover(ctx, service)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -178,7 +188,7 @@ func (c *Client) post(ctx context.Context, path string, payload any) ([]byte, in
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Api-Version", apiVersion)
+	req.Header.Set("Api-Version", version)
 	req.Header.Set("client-request-id", uuid.NewString())
 	req.Header.Set("User-Agent", c.callerInfo)
 	resp, err := c.http.Do(req)

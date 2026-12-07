@@ -1,5 +1,5 @@
 // Command intune-mock serves a test double of Entra ID, Graph discovery and the
-// Intune ScepActions API, so scep-intune can be exercised end to end without a
+// Intune ScepActions API, so step-intune can be exercised end to end without a
 // Microsoft tenant. For tests and local development only. See docs/testing.md.
 //
 // Every flag can also be set with the environment variable MOCK_<FLAG>, with
@@ -21,7 +21,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intunemock"
+	"github.com/KerckhoffsLabs/step-intune/internal/intunemock"
 )
 
 // applyEnv sets each flag from MOCK_<FLAG> (dashes as underscores) when that

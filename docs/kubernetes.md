@@ -24,11 +24,11 @@ credential for the bridge's service account:
 
 ```json
 {
-  "name": "scep-intune-k8s",
+  "name": "step-intune-k8s",
   "issuer": "<your cluster's service account issuer URL>",
-  "subject": "system:serviceaccount:scep-intune:scep-intune",
+  "subject": "system:serviceaccount:step-intune:step-intune",
   "audiences": ["api://AzureADTokenExchange"],
-  "description": "scep-intune bridge pods"
+  "description": "step-intune bridge pods"
 }
 ```
 
@@ -62,8 +62,8 @@ first three when its own settings are empty; don't hard-code the token path.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: scep-intune
-  namespace: scep-intune
+  name: step-intune
+  namespace: step-intune
   annotations:
     azure.workload.identity/client-id: "<app (client) ID>"
     azure.workload.identity/tenant-id: "<tenant ID>"
@@ -77,9 +77,9 @@ metadata:
   labels:
     azure.workload.identity/use: "true"
 spec:
-  serviceAccountName: scep-intune
+  serviceAccountName: step-intune
   containers:
-    - name: scep-intune
+    - name: step-intune
       env:
         - name: INTUNE_AUTH
           value: workload_identity
@@ -91,9 +91,9 @@ Project the token yourself and point the bridge at it:
 
 ```yaml
 spec:
-  serviceAccountName: scep-intune
+  serviceAccountName: step-intune
   containers:
-    - name: scep-intune
+    - name: step-intune
       env:
         - {name: INTUNE_AUTH, value: workload_identity}
         - {name: INTUNE_TENANT_ID, value: "<tenant ID>"}
@@ -122,18 +122,18 @@ suits software in a CA's issuing path:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: scep-intune
-  namespace: scep-intune
+  name: step-intune
+  namespace: step-intune
 spec:
   replicas: 2
-  selector: {matchLabels: {app: scep-intune}}
+  selector: {matchLabels: {app: step-intune}}
   template:
     metadata:
       labels:
-        app: scep-intune
+        app: step-intune
         azure.workload.identity/use: "true"
     spec:
-      serviceAccountName: scep-intune
+      serviceAccountName: step-intune
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -142,9 +142,9 @@ spec:
         fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
-        - name: scep-intune
-          image: <your-registry>/scep-intune:<version>@sha256:<digest>
-          args: ["-config", "/etc/scep-intune/config.yaml"]
+        - name: step-intune
+          image: <your-registry>/step-intune:<version>@sha256:<digest>
+          args: ["run", "--config", "/etc/step-intune/config.yaml"]
           env:
             - {name: INTUNE_AUTH, value: workload_identity}
             - {name: SCEP_VALIDATE_SECRET_FILE, value: /var/run/secrets/scep/validate}
@@ -160,18 +160,18 @@ spec:
             requests: {cpu: 50m, memory: 32Mi}
             limits: {memory: 128Mi}
           volumeMounts:
-            - {name: config, mountPath: /etc/scep-intune, readOnly: true}
+            - {name: config, mountPath: /etc/step-intune, readOnly: true}
             - {name: webhook-secrets, mountPath: /var/run/secrets/scep, readOnly: true}
-            - {name: tls, mountPath: /etc/scep-intune/tls, readOnly: true}
+            - {name: tls, mountPath: /etc/step-intune/tls, readOnly: true}
       volumes:
         - name: config
-          configMap: {name: scep-intune}   # keys: config.yaml, step-ca-root.crt
+          configMap: {name: step-intune}   # keys: config.yaml, step-ca-root.crt
         - name: webhook-secrets
           secret:
-            secretName: scep-intune-webhook   # keys: validate, notify (base64 text as printed by step)
+            secretName: step-intune-webhook   # keys: validate, notify (base64 text as printed by step)
             defaultMode: 0400
         - name: tls
-          secret: {secretName: scep-intune-tls, defaultMode: 0400}  # e.g. issued and renewed by cert-manager
+          secret: {secretName: step-intune-tls, defaultMode: 0400}  # e.g. issued and renewed by cert-manager
 ```
 
 with this `config.yaml` in the config map, next to step-ca's root certificate
@@ -182,9 +182,9 @@ server:
   listen: ":8443"
   tls:
     enabled: true
-    cert: /etc/scep-intune/tls/tls.crt
-    key: /etc/scep-intune/tls/tls.key
-    client_ca: /etc/scep-intune/step-ca-root.crt       # mutual TLS: only step-ca may call
+    cert: /etc/step-intune/tls/tls.crt
+    key: /etc/step-intune/tls/tls.key
+    client_ca: /etc/step-intune/step-ca-root.crt       # mutual TLS: only step-ca may call
     client_dns_names: [ca.example.internal]            # one of step-ca's dnsNames
 intune:
   auth: workload_identity
@@ -201,10 +201,10 @@ And restrict the network to exactly what the bridge needs:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: scep-intune
-  namespace: scep-intune
+  name: step-intune
+  namespace: step-intune
 spec:
-  podSelector: {matchLabels: {app: scep-intune}}
+  podSelector: {matchLabels: {app: step-intune}}
   policyTypes: [Ingress, Egress]
   ingress:
     - from:   # step-ca only

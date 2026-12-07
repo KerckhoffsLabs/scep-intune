@@ -1,4 +1,4 @@
-# scep-intune — Microsoft Intune SCEP webhook bridge.
+# step-intune — Microsoft Intune SCEP webhook bridge.
 #
 # Validates step-ca SCEP enrollments against Intune and reports issuance results,
 # via step-ca's SCEPCHALLENGE (-> /validate) and NOTIFYING (-> /notify) webhooks.
@@ -37,3 +37,14 @@ intune:
   # graph_url: "https://graph.microsoft.com/"              # or env INTUNE_GRAPH_URL
   # resource_url: "https://api.manage.microsoft.com/"      # or env INTUNE_RESOURCE_URL
   # app_id: "0000000a-0000-0000-c000-000000000000"         # or env INTUNE_APP_ID
+# `step-intune revoke` only: carries out Intune's revocation requests on step-ca
+# (docs/revocation.md). The bridge ignores this section.
+# revoke:
+#   issuer_name: ""            # the issuing CA's common name, as the bridge reports it
+#   max_requests: 100          # per run, 1 to 500
+#   stepca:
+#     url: ""                  # https://<one of step-ca's dnsNames>
+#     root: ""                 # PEM root of step-ca's TLS certificate
+#     provisioner: ""          # a JWK provisioner that can only revoke
+#     key_file: ""             # its encrypted key (ca.json's encryptedKey)
+#     password_file: ""        # its password

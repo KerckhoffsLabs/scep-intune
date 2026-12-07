@@ -1,7 +1,7 @@
 # Configuration
 
 The bridge reads a YAML config file (default `config.yaml`, override with
-`-config`). Copy [`config.example.yaml`](../config.example.yaml) and adjust.
+`step-intune run --config`, or `-c`). Copy [`config.example.yaml`](../config.example.yaml) and adjust.
 Secrets should come from the **environment** rather than the file.
 
 ## File reference
@@ -48,6 +48,18 @@ logging:
   output: "stdout"          # "stdout", "stderr", or a file path (append/created)
   format: "json"            # "json" or "text"
   level: "info"             # "debug", "info", "warn", or "error"
+
+# `step-intune revoke` only (docs/revocation.md); the bridge ignores it. The
+# revoke command reads intune, logging and revoke, and needs no server or webhook.
+revoke:
+  issuer_name: ""           # the issuing CA's common name, as the bridge reports it (required)
+  max_requests: 100         # requests per run, 1-500
+  stepca:
+    url: ""                 # step-ca's https URL; its host is one of step-ca's dnsNames (required)
+    root: ""                # PEM root step-ca's TLS certificate chains to (required)
+    provisioner: ""         # the JWK provisioner's name (required)
+    key_file: ""            # its encrypted private key: ca.json's encryptedKey (required)
+    password_file: ""       # the password that decrypts it (required)
 ```
 
 ## Environment overrides

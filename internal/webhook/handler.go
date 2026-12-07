@@ -26,7 +26,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
 )
 
 // maxBody caps a webhook request body. step-ca webhook payloads are small.

@@ -461,7 +461,7 @@ func TestClientRefusesRedirects(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	c := New(&fakeTokens{}, "test", Endpoints{GraphURL: srv.URL + "/", ResourceURL: testResourceURL, AppID: "a"})
-	if _, err := c.discover(context.Background()); err == nil {
+	if _, err := c.discover(context.Background(), validationServiceName); err == nil {
 		t.Fatal("discovery followed or accepted a redirect")
 	}
 	if followed {
@@ -476,7 +476,7 @@ func TestClientBoundsResponseSize(t *testing.T) {
 	}))
 	t.Cleanup(big.Close)
 	c := newTestClient(srv)
-	c.baseURI = big.URL
+	c.services[validationServiceName] = big.URL
 	if err := c.Validate(context.Background(), "t", []byte("csr")); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("err = %v, want size error", err)
 	}
@@ -488,11 +488,11 @@ func TestCheckServiceURIRejectsUserinfoQueryFragment(t *testing.T) {
 		"https://u:p@svc.example/", "https://svc.example/?q=1", "https://svc.example/#f", "http://svc.example/",
 		"https://svc.example#", "https://svc.example?", "https://svc.example/path?",
 	} {
-		if err := c.checkServiceURI(u); err == nil {
+		if err := c.checkServiceURI(validationServiceName, u); err == nil {
 			t.Errorf("%s accepted", u)
 		}
 	}
-	if err := c.checkServiceURI("https://fef.msua06.manage.microsoft.com/TrafficGateway/Service"); err != nil {
+	if err := c.checkServiceURI(validationServiceName, "https://fef.msua06.manage.microsoft.com/TrafficGateway/Service"); err != nil {
 		t.Errorf("valid URI refused: %v", err)
 	}
 }
@@ -507,7 +507,7 @@ func TestCheckServiceURIErrorNamesRedactedURI(t *testing.T) {
 		"https://svc.example/p?sig=hunter2",
 		"https://svc.example/p#hunter2",
 	} {
-		err := c.checkServiceURI(uri)
+		err := c.checkServiceURI(validationServiceName, uri)
 		if err == nil || !strings.Contains(err.Error(), "https://svc.example/p") || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("%s: err = %v, want https://svc.example/p named without the secret", uri, err)
 		}

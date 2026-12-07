@@ -1,13 +1,13 @@
-// Command scep-intune is a webhook bridge: it lets a vanilla step-ca SCEP
-// provisioner validate enrollments against Microsoft Intune and report issuance
-// results, via step-ca's SCEPCHALLENGE and NOTIFYING webhooks.
+// Command step-intune connects a vanilla step-ca to Microsoft Intune. Its run
+// command is a webhook bridge: it lets step-ca's SCEP provisioner validate
+// enrollments against Intune and report issuance results, via step-ca's
+// SCEPCHALLENGE and NOTIFYING webhooks. Its revoke command carries out, on
+// step-ca, the certificate revocations Intune requests.
 package main
 
 import (
 	"context"
 	"crypto/tls"
-	"errors"
-	"flag"
 	"io"
 	"log/slog"
 	"net"
@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/config"
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
-	"github.com/KerckhoffsLabs/scep-intune/internal/tlsconf"
-	"github.com/KerckhoffsLabs/scep-intune/internal/webhook"
+	"github.com/KerckhoffsLabs/step-intune/internal/config"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/tlsconf"
+	"github.com/KerckhoffsLabs/step-intune/internal/webhook"
 )
 
 // certReloadInterval is how often the TLS certificate files are checked for
@@ -34,25 +34,14 @@ func main() {
 	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run starts the bridge and blocks until it fails or a shutdown signal (or the
-// cancellation of parent) drains it. args are the command-line arguments
-// without the program name; stdout receives the bootstrap log and stderr the
-// usage text.
-func run(parent context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("scep-intune", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfgPath := fs.String("config", "config.yaml", "path to YAML config")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-
+// serve starts the bridge with the config at cfgPath, and blocks until it
+// fails or a shutdown signal (or the cancellation of parent) drains it. stdout
+// receives the bootstrap log.
+func serve(parent context.Context, cfgPath string, stdout io.Writer) int {
 	// Bootstrap logger until config (which may redirect logs to a file) loads.
 	log := slog.New(slog.NewJSONHandler(stdout, nil))
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		log.Error("config", "err", err)
 		return 1

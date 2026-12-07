@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/KerckhoffsLabs/scep-intune/internal/intune"
+	"github.com/KerckhoffsLabs/step-intune/internal/intune"
 )
 
 // scopeTokens hands out the mock's token format, so the real client's scope
