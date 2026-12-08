@@ -152,24 +152,27 @@ func (h *handler) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	// The CSR must at least parse: Intune matches its challenge against it,
 	// and step-ca will sign what it describes.
-	if _, err := x509.ParseCertificateRequest(req.X509CertificateRequest.Raw); err != nil {
+	csr, err := x509.ParseCertificateRequest(req.X509CertificateRequest.Raw)
+	if err != nil {
 		h.log.Warn("unparseable certificate request", "transactionID", req.SCEPTransactionID, "err", err)
 		http.Error(w, "invalid certificate request", http.StatusBadRequest)
 		return
 	}
-	err := h.intune.Validate(r.Context(), req.SCEPTransactionID, req.X509CertificateRequest.Raw)
+	start := time.Now()
+	err = h.intune.Validate(r.Context(), req.SCEPTransactionID, req.X509CertificateRequest.Raw)
+	log := h.log.With("transactionID", req.SCEPTransactionID, "subject", csr.Subject.String(), "duration_ms", time.Since(start).Milliseconds())
 	switch {
 	case err == nil:
-		h.log.Info("intune validated challenge", "transactionID", req.SCEPTransactionID)
+		log.Info("intune validated challenge")
 		writeAllow(w, true)
 	case errors.Is(err, intune.ErrRejected):
 		// Definitive rejection (bad/expired challenge): tell step-ca to deny.
-		h.log.Warn("intune rejected challenge", "transactionID", req.SCEPTransactionID, "err", err)
+		log.Warn("intune rejected challenge", "err", err)
 		writeAllow(w, false)
 	default:
 		// Transient/transport failure: 5xx so step-ca fails the request and the
 		// device retries, rather than treating it as a permanent rejection.
-		h.log.Error("intune validate error", "transactionID", req.SCEPTransactionID, "err", err)
+		log.Error("intune validate error", "err", err)
 		http.Error(w, "intune upstream error", http.StatusBadGateway)
 	}
 }
@@ -187,23 +190,34 @@ func (h *handler) handleNotify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var err error
+	start := time.Now()
 	success := req.X509Certificate != nil && len(req.X509Certificate.Raw) > 0
+	attrs := []any{"transactionID", req.SCEPTransactionID, "success", success}
 	if success {
 		var cert *x509.Certificate
 		if cert, err = x509.ParseCertificate(req.X509Certificate.Raw); err != nil {
 			http.Error(w, "invalid certificate", http.StatusBadRequest)
 			return
 		}
+		// The certificate as Intune receives it; the serial in decimal, as the
+		// revocation command logs it.
+		attrs = append(attrs, "subject", cert.Subject.String(), "serial", cert.SerialNumber.String(),
+			"thumbprint", intune.Thumbprint(cert), "not_after", cert.NotAfter.UTC().Format(time.RFC3339))
 		err = h.intune.NotifySuccess(r.Context(), req.SCEPTransactionID, csrDER, cert)
 	} else {
+		if csr, perr := x509.ParseCertificateRequest(csrDER); perr == nil {
+			attrs = append(attrs, "subject", csr.Subject.String())
+		}
+		attrs = append(attrs, "scep_error_code", req.SCEPErrorCode, "scep_error_description", req.SCEPErrorDescription)
 		err = h.intune.NotifyFailure(r.Context(), req.SCEPTransactionID, csrDER, hResult(req.SCEPErrorCode), req.SCEPErrorDescription)
 	}
+	log := h.log.With(append(attrs, "duration_ms", time.Since(start).Milliseconds())...)
 	if err != nil {
-		h.log.Error("intune notify error", "transactionID", req.SCEPTransactionID, "err", err)
+		log.Error("intune notify error", "err", err)
 		http.Error(w, "intune upstream error", http.StatusBadGateway)
 		return
 	}
-	h.log.Info("intune notified", "transactionID", req.SCEPTransactionID, "success", success)
+	log.Info("intune notified")
 	writeAllow(w, true)
 }
 
