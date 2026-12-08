@@ -1,7 +1,7 @@
 # Revocation: `step-intune revoke`
 
-When a device is retired, wiped or removed from Intune, or when its SCEP profile
-is removed, Intune asks the CA to revoke the device's certificate. It queues a
+When a device is retired, wiped or removed from Intune, Intune asks the CA to
+revoke the certificates it issued the device. It queues a
 **revocation request** that the CA's connector must download, carry out, and
 answer. `step-intune revoke` is that connector for step-ca. Each run handles one
 batch and exits:
@@ -47,8 +47,11 @@ After each download, Intune sends no revocation request for 60 minutes
 a request one run downloads but fails to answer comes back an hour later.
 
 Tested against a real tenant with a Windows device: retiring it in Intune
-queued the revocation request within two minutes. Removing the SCEP profile's
-assignment queued none in the nine minutes we waited.
+queued, within two minutes, a request for every certificate Intune had issued
+it, including those of SCEP profiles deleted since, expired ones and renewed
+ones. Microsoft lists removing the SCEP profile among the triggers too, but
+deleting a profile or removing its assignment queued none (we waited up to 33
+minutes), and Windows kept the certificates.
 
 ## What it reports
 
