@@ -357,6 +357,13 @@ func TestDiscoveryFailures(t *testing.T) {
 			handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) },
 			want:    "discovery returned HTTP 403",
 		},
+		"graph error": {
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"error":{"code":"Authorization_RequestDenied","message":"Insufficient privileges to complete the operation."}}`)
+			},
+			want: "discovery returned HTTP 403: Authorization_RequestDenied: Insufficient privileges to complete the operation.",
+		},
 		"http 400": {
 			handler: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusBadRequest)
@@ -511,5 +518,68 @@ func TestCheckServiceURIErrorNamesRedactedURI(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "https://svc.example/p") || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("%s: err = %v, want https://svc.example/p named without the secret", uri, err)
 		}
+	}
+}
+
+// A non-2xx error carries Intune's reason: its OData error's code and message,
+// or a short excerpt of another body. Without it, an HTTP 400 can't be
+// diagnosed from the bridge's logs.
+func TestHTTPErrorCarriesIntuneReason(t *testing.T) {
+	long := strings.Repeat("x", 1000)
+	for name, tc := range map[string]struct {
+		body string
+		want []string
+		not  []string
+	}{
+		"odata error": {
+			body: `{"error":{"code":"ModelValidationFailure","message":"Cannot read the value '0' as a quoted JSON string value.","innererror":{"stacktrace":"at Microsoft.OData"}}}`,
+			want: []string{"HTTP 400", "ModelValidationFailure: Cannot read the value '0' as a quoted JSON string value."},
+			not:  []string{"stacktrace", "Microsoft.OData"},
+		},
+		// Intune's OData messages may quote the request, which holds the CSR
+		// and so the device's challenge: keep only what comes before.
+		"request quoted": {
+			body: `{"error":{"code":"BadRequest","message":"Invalid payload. Error found near: \"csr\":\"MIIB-the-challenge\"} <---"}}`,
+			want: []string{"BadRequest: Invalid payload."},
+			not:  []string{"MIIB", "the-challenge", "Error found near"},
+		},
+		"flat code and message": {
+			body: `{"code":"ChallengeExpired","message":"too late"}`,
+			want: []string{"ChallengeExpired: too late"},
+		},
+		"plain text": {
+			body: "upstream\n\tconnect error\x00",
+			want: []string{"HTTP 400: upstream connect error"},
+		},
+		"long": {
+			body: long,
+			want: []string{strings.Repeat("x", 300) + "…"},
+			not:  []string{strings.Repeat("x", 301)},
+		},
+		"empty": {
+			body: "",
+			want: []string{"returned HTTP 400"},
+			not:  []string{"HTTP 400:"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := newTestClient(serveValidate(t, http.StatusBadRequest, tc.body)).Validate(context.Background(), "txn", []byte("der"))
+			if err == nil || errors.Is(err, ErrRejected) {
+				t.Fatalf("err = %v", err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("err = %q, want it to contain %q", err, w)
+				}
+			}
+			for _, n := range tc.not {
+				if strings.Contains(err.Error(), n) {
+					t.Errorf("err = %q, must not contain %q", err, n)
+				}
+			}
+			if strings.HasSuffix(err.Error(), "HTTP 400:") {
+				t.Errorf("err = %q ends with an empty reason", err)
+			}
+		})
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -112,7 +113,8 @@ func (c *Client) discover(ctx context.Context, service string) (string, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("intune: discovery returned HTTP %d", resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+		return "", fmt.Errorf("intune: discovery returned HTTP %d%s", resp.StatusCode, errorReason(body))
 	}
 	var disc discoveryResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&disc); err != nil {
@@ -207,7 +209,7 @@ func (c *Client) postTo(ctx context.Context, service, version, path string, payl
 	// validation rejection (which Intune returns as HTTP 200 with a code).
 	// Surfacing it as an error keeps callers from misparsing an error body.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return rb, resp.StatusCode, fmt.Errorf("intune: %s returned HTTP %d", path, resp.StatusCode)
+		return rb, resp.StatusCode, fmt.Errorf("intune: %s returned HTTP %d%s", path, resp.StatusCode, errorReason(rb))
 	}
 	return rb, resp.StatusCode, nil
 }
@@ -278,4 +280,48 @@ func (c *Client) NotifyFailure(ctx context.Context, txnID string, csrDER []byte,
 		return err
 	}
 	return checkCode("failure notification", rb)
+}
+
+// maxReasonLen bounds the reason errorReason quotes from a body.
+const maxReasonLen = 300
+
+// errorReason returns ": <reason>" for a non-2xx body, or "" when it has none:
+// an OData error's "code: message" (Intune's format, with or without the
+// "error" wrapper), otherwise the body itself, flattened to one line and cut to
+// maxReasonLen runes. Intune's messages may quote the request after "Error
+// found near:"; for validateRequest that holds the CSR and so the challenge, so
+// the quote is dropped.
+func errorReason(body []byte) string {
+	var odata struct {
+		Error *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	reason := ""
+	if json.Unmarshal(body, &odata) == nil {
+		code, msg := odata.Code, odata.Message
+		if odata.Error != nil {
+			code, msg = odata.Error.Code, odata.Error.Message
+		}
+		if i := strings.Index(msg, "Error found near:"); i >= 0 {
+			msg = msg[:i]
+		}
+		reason = strings.TrimSpace(strings.TrimSpace(code) + ": " + strings.TrimSpace(msg))
+		reason = strings.TrimSuffix(strings.TrimPrefix(reason, ": "), ":")
+	} else {
+		reason = string(body)
+	}
+	reason = strings.Join(strings.FieldsFunc(reason, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
+	if reason == "" {
+		return ""
+	}
+	if r := []rune(reason); len(r) > maxReasonLen {
+		reason = string(r[:maxReasonLen]) + "…"
+	}
+	return ": " + reason
 }
