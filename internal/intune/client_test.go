@@ -567,19 +567,25 @@ func TestHTTPErrorCarriesIntuneReason(t *testing.T) {
 			if err == nil || errors.Is(err, ErrRejected) {
 				t.Fatalf("err = %v", err)
 			}
-			for _, w := range tc.want {
-				if !strings.Contains(err.Error(), w) {
-					t.Errorf("err = %q, want it to contain %q", err, w)
-				}
-			}
-			for _, n := range tc.not {
-				if strings.Contains(err.Error(), n) {
-					t.Errorf("err = %q, must not contain %q", err, n)
-				}
-			}
+			checkContains(t, err.Error(), tc.want, tc.not)
 			if strings.HasSuffix(err.Error(), "HTTP 400:") {
 				t.Errorf("err = %q ends with an empty reason", err)
 			}
 		})
+	}
+}
+
+// checkContains reports each of want missing from s, and each of not in it.
+func checkContains(t *testing.T, s string, want, not []string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(s, w) {
+			t.Errorf("%q: want it to contain %q", s, w)
+		}
+	}
+	for _, n := range not {
+		if strings.Contains(s, n) {
+			t.Errorf("%q: must not contain %q", s, n)
+		}
 	}
 }
