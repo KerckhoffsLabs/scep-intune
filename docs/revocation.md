@@ -50,8 +50,8 @@ Tested against a real tenant with a Windows device: retiring it in Intune
 queued, within two minutes, a request for every certificate Intune had issued
 it, including those of SCEP profiles deleted since, expired ones and renewed
 ones. Microsoft lists removing the SCEP profile among the triggers too, but
-deleting a profile or removing its assignment queued none (we waited up to 33
-minutes), and Windows kept the certificates.
+deleting a profile or removing its assignment queued none, and Windows kept the
+certificates.
 
 ## What it reports
 
