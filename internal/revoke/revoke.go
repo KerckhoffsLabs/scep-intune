@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/KerckhoffsLabs/step-intune/internal/intune"
 	"github.com/KerckhoffsLabs/step-intune/internal/stepca"
@@ -60,8 +61,19 @@ func Run(ctx context.Context, in Intune, ca CA, opts Options) (Summary, error) {
 		return sum, nil
 	}
 	results := make([]intune.RevocationResult, 0, len(reqs))
+	// noAnswer is why step-ca last gave no answer (unreachable, timeout, run
+	// cancelled). Each further call would wait as long, possibly past the
+	// job's deadline, so the requests left aren't tried: they're reported
+	// retryable, and Intune sends them again.
+	var noAnswer error
 	for _, r := range reqs {
-		res, already := revokeOne(ctx, ca, opts.IssuerName, r)
+		var res intune.RevocationResult
+		var already bool
+		if noAnswer != nil {
+			res = notTried(r, noAnswer)
+		} else {
+			res, already, noAnswer = revokeOne(ctx, ca, opts.IssuerName, r)
+		}
 		log := opts.Log.With("request_context", r.RequestContext, "serial", r.SerialNumber, "issuer", r.IssuerName)
 		switch {
 		case !res.Succeeded:
@@ -76,17 +88,32 @@ func Run(ctx context.Context, in Intune, ca CA, opts Options) (Summary, error) {
 		}
 		results = append(results, res)
 	}
-	if err := in.UploadRevocationResults(ctx, results); err != nil {
+	// The run may have been cancelled (SIGTERM at the job's deadline): the
+	// results still go to Intune, within the grace period before SIGKILL.
+	uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadTimeout)
+	defer cancel()
+	if err := in.UploadRevocationResults(uctx, results); err != nil {
 		return sum, fmt.Errorf("upload revocation results: %w", err)
 	}
 	return sum, nil
 }
 
+// uploadTimeout bounds the upload of the results. Kubernetes waits 30 s by
+// default between SIGTERM and SIGKILL.
+const uploadTimeout = 20 * time.Second
+
+// notTried is the result of a request left untried because step-ca gave no
+// answer to an earlier one.
+func notTried(r intune.RevocationRequest, why error) intune.RevocationResult {
+	return intune.RevocationResult{RequestContext: r.RequestContext, ErrorCode: intune.ErrorCodeServiceUnavailable,
+		ErrorMessage: fmt.Sprintf("not tried: step-ca gave no answer to an earlier request: %v", why)}
+}
+
 // revokeOne carries out one request. already reports a success that found the
-// certificate revoked before.
-func revokeOne(ctx context.Context, ca CA, issuer string, r intune.RevocationRequest) (res intune.RevocationResult, already bool) {
-	fail := func(code intune.ErrorCode, format string, args ...any) (intune.RevocationResult, bool) {
-		return intune.RevocationResult{RequestContext: r.RequestContext, ErrorCode: code, ErrorMessage: fmt.Sprintf(format, args...)}, false
+// certificate revoked before; noAnswer is set when step-ca gave no answer.
+func revokeOne(ctx context.Context, ca CA, issuer string, r intune.RevocationRequest) (res intune.RevocationResult, already bool, noAnswer error) {
+	fail := func(code intune.ErrorCode, format string, args ...any) (intune.RevocationResult, bool, error) {
+		return intune.RevocationResult{RequestContext: r.RequestContext, ErrorCode: code, ErrorMessage: fmt.Sprintf(format, args...)}, false, nil
 	}
 	ok := intune.RevocationResult{RequestContext: r.RequestContext, Succeeded: true}
 	// Intune filters by issuer on download; a request that still names another
@@ -103,17 +130,21 @@ func revokeOne(ctx context.Context, ca CA, issuer string, r intune.RevocationReq
 	var ce *stepca.Error
 	switch {
 	case err == nil:
-		return ok, false
+		return ok, false, nil
 	case errors.As(err, &ce) && ce.AlreadyRevoked():
-		return ok, true
+		return ok, true, nil
 	case errors.As(err, &ce) && (ce.Status == http.StatusUnauthorized || ce.Status == http.StatusForbidden):
 		// The provisioner's token was refused: a setup problem, retried once fixed.
 		return fail(intune.ErrorCodeAuthentication, "step-ca refused the revocation token: %s", ce.Message)
 	case errors.As(err, &ce) && ce.Status != http.StatusTooManyRequests && ce.Status < http.StatusInternalServerError:
 		return fail(intune.ErrorCodeNonRetryable, "step-ca refused the revocation: HTTP %d: %s", ce.Status, ce.Message)
-	default:
-		// 429, 5xx, or no answer: step-ca may succeed later.
+	case errors.As(err, &ce):
+		// 429 or 5xx: step-ca may succeed later.
 		return fail(intune.ErrorCodeServiceUnavailable, "%v", err)
+	default:
+		// No answer: unreachable, timed out, or the run was cancelled.
+		res, _, _ = fail(intune.ErrorCodeServiceUnavailable, "%v", err)
+		return res, false, err
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/KerckhoffsLabs/step-intune/internal/intune"
@@ -22,6 +23,8 @@ type fakeIntune struct {
 	issuer   string
 	uploaded []intune.RevocationResult
 	uploads  int
+	// uploadCtxErr is the upload context's Err() when the upload was made.
+	uploadCtxErr error
 }
 
 func (f *fakeIntune) DownloadRevocationRequests(_ context.Context, maxRequests int, issuer string) ([]intune.RevocationRequest, error) {
@@ -29,7 +32,8 @@ func (f *fakeIntune) DownloadRevocationRequests(_ context.Context, maxRequests i
 	return f.requests, f.downloadErr
 }
 
-func (f *fakeIntune) UploadRevocationResults(_ context.Context, r []intune.RevocationResult) error {
+func (f *fakeIntune) UploadRevocationResults(ctx context.Context, r []intune.RevocationResult) error {
+	f.uploadCtxErr = ctx.Err()
 	f.uploads++
 	f.uploaded = r
 	return f.uploadErr
@@ -40,10 +44,18 @@ func (f *fakeIntune) UploadRevocationResults(_ context.Context, r []intune.Revoc
 type fakeCA struct {
 	errs    map[string]error
 	revoked []string
+	// onRevoke, when set, runs on every call, before the answer.
+	onRevoke func()
 }
 
-func (f *fakeCA) Revoke(_ context.Context, serial, _ string) error {
+func (f *fakeCA) Revoke(ctx context.Context, serial, _ string) error {
 	f.revoked = append(f.revoked, serial)
+	if f.onRevoke != nil {
+		f.onRevoke()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return f.errs[serial]
 }
 
@@ -216,5 +228,67 @@ func TestUploadFailure(t *testing.T) {
 	}
 	if sum.Revoked != 1 {
 		t.Errorf("summary %+v", sum)
+	}
+}
+
+// When step-ca gives no answer (unreachable, timeout), the next requests would
+// each wait as long: they aren't tried, and are reported retryable, so a run
+// during an outage ends in seconds and still tells Intune.
+func TestStopsCallingTheCAAfterNoAnswer(t *testing.T) {
+	in := &fakeIntune{requests: []intune.RevocationRequest{req("c1", "1"), req("c2", "2"), req("c3", "3")}}
+	ca := &fakeCA{errs: map[string]error{"1": errors.New(`Post "https://ca/1.0/revoke": context deadline exceeded`)}}
+	sum, err := Run(context.Background(), in, ca, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ca.revoked) != 1 {
+		t.Errorf("step-ca was asked %v, want only the first", ca.revoked)
+	}
+	if sum.Failed != 3 || len(in.uploaded) != 3 {
+		t.Fatalf("summary %+v, uploaded %d results", sum, len(in.uploaded))
+	}
+	for i, r := range in.uploaded {
+		if r.Succeeded || r.ErrorCode != intune.ErrorCodeServiceUnavailable {
+			t.Errorf("result %d = %+v, want a retryable failure", i, r)
+		}
+	}
+	for _, r := range in.uploaded[1:] {
+		if !strings.Contains(r.ErrorMessage, "not tried") || !strings.Contains(r.ErrorMessage, "context deadline exceeded") {
+			t.Errorf("message %q should say it wasn't tried, and why", r.ErrorMessage)
+		}
+	}
+}
+
+// An HTTP error from step-ca is an answer: step-ca is up, so the run goes on.
+func TestCAErrorAnswersDoNotStopTheRun(t *testing.T) {
+	in := &fakeIntune{requests: []intune.RevocationRequest{req("c1", "1"), req("c2", "2")}}
+	ca := &fakeCA{errs: map[string]error{"1": &stepca.Error{Status: http.StatusServiceUnavailable, Message: "busy"}}}
+	if _, err := Run(context.Background(), in, ca, opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(ca.revoked) != 2 {
+		t.Errorf("step-ca was asked %v, want both", ca.revoked)
+	}
+	if !in.uploaded[1].Succeeded {
+		t.Errorf("second result = %+v", in.uploaded[1])
+	}
+}
+
+// When the run is cancelled (SIGTERM: the job's deadline), the requests left
+// aren't tried, and the results are still uploaded, on a context of their own.
+func TestUploadsAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	in := &fakeIntune{requests: []intune.RevocationRequest{req("c1", "1"), req("c2", "2"), req("c3", "3")}}
+	ca := &fakeCA{onRevoke: cancel}
+	sum, err := Run(ctx, in, ca, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.uploads != 1 || in.uploadCtxErr != nil {
+		t.Fatalf("uploads = %d, upload context err = %v; want one upload on a live context", in.uploads, in.uploadCtxErr)
+	}
+	if len(ca.revoked) != 1 || sum.Failed != 3 {
+		t.Errorf("step-ca was asked %v, summary %+v", ca.revoked, sum)
 	}
 }

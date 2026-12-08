@@ -61,6 +61,17 @@ assignment queued none in the nine minutes we waited.
 | Token refused (HTTP 401 or 403): wrong key, provisioner removed, clock skew | failed, `4103` Authentication | retried |
 | Other 4xx | failed, `4000` NonRetryable | final |
 | 429, 5xx, or step-ca unreachable | failed, `4101` ServiceUnavailable | retried |
+| Not tried: step-ca gave no answer to an earlier request of the run | failed, `4101` ServiceUnavailable | retried |
+
+**When step-ca doesn't answer.** A request step-ca gives no answer to (unreachable,
+or no response within 30 seconds) ends the run's calls to step-ca: the requests
+left aren't tried, and are reported retryable. A run during an outage so takes
+seconds rather than 30 seconds per request, and still reports to Intune. An HTTP
+error from step-ca is an answer, and the run goes on.
+
+**When the run is stopped.** On SIGTERM, as Kubernetes sends at
+`activeDeadlineSeconds`, the requests left aren't tried either, and the results
+are uploaded within 20 seconds, before the default 30-second grace period ends.
 
 The run exits `1` if any request failed or Intune couldn't be reached, so the
 Job shows the failure; otherwise it exits `0`.
