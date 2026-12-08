@@ -105,8 +105,10 @@ const uploadTimeout = 20 * time.Second
 // notTried is the result of a request left untried because step-ca gave no
 // answer to an earlier one.
 func notTried(r intune.RevocationRequest, why error) intune.RevocationResult {
-	return intune.RevocationResult{RequestContext: r.RequestContext, ErrorCode: intune.ErrorCodeServiceUnavailable,
-		ErrorMessage: fmt.Sprintf("not tried: step-ca gave no answer to an earlier request: %v", why)}
+	return intune.RevocationResult{
+		RequestContext: r.RequestContext, ErrorCode: intune.ErrorCodeServiceUnavailable,
+		ErrorMessage: fmt.Sprintf("not tried: step-ca gave no answer to an earlier request: %v", why),
+	}
 }
 
 // revokeOne carries out one request. already reports a success that found the
