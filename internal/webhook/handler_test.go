@@ -683,3 +683,100 @@ func TestNotifyFailureWithoutErrorCodeIsEFail(t *testing.T) {
 		t.Errorf("hResult = %d, want E_FAIL (%d)", fi.lastHResult, hResultFail)
 	}
 }
+
+// logsOf runs req through a handler with v and returns its JSON log lines.
+func logsOf(t *testing.T, v Validator, req *http.Request) []map[string]any {
+	t.Helper()
+	var buf bytes.Buffer
+	do(newHandlerWith(t, v, Options{Log: slog.New(slog.NewJSONHandler(&buf, nil))}), req)
+	var lines []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatalf("log line %q: %v", l, err)
+		}
+		lines = append(lines, m)
+	}
+	return lines
+}
+
+// lineWith returns the log line whose msg is msg.
+func lineWith(t *testing.T, lines []map[string]any, msg string) map[string]any {
+	t.Helper()
+	for _, l := range lines {
+		if l["msg"] == msg {
+			return l
+		}
+	}
+	t.Fatalf("no %q log line in %v", msg, lines)
+	return nil
+}
+
+// Every validate outcome names the device (the CSR's subject) and how long
+// Intune took, so a slow or refusing Intune shows in the logs.
+func TestValidateLogsDeviceAndDuration(t *testing.T) {
+	for msg, v := range map[string]*fakeIntune{
+		"intune validated challenge": {},
+		"intune rejected challenge":  {validateErr: fmt.Errorf("%w: bad", intune.ErrRejected)},
+		"intune validate error":      {validateErr: errors.New("HTTP 500")},
+	} {
+		t.Run(msg, func(t *testing.T) {
+			l := lineWith(t, logsOf(t, v, signed("/validate", map[string]any{
+				"scepTransactionID":      "txn-20",
+				"x509CertificateRequest": map[string]any{"raw": testCSR},
+			})), msg)
+			if l["subject"] != "CN=dev" {
+				t.Errorf("subject = %v", l["subject"])
+			}
+			if _, ok := l["duration_ms"].(float64); !ok {
+				t.Errorf("duration_ms = %v", l["duration_ms"])
+			}
+		})
+	}
+}
+
+// A success notification logs the certificate as Intune receives it: decimal
+// serial (as the revocation logs print it), thumbprint, subject, expiry.
+func TestNotifySuccessLogsCertificate(t *testing.T) {
+	for msg, v := range map[string]*fakeIntune{
+		"intune notified":     {},
+		"intune notify error": {notifyErr: errors.New("HTTP 400")},
+	} {
+		t.Run(msg, func(t *testing.T) {
+			der := testCertDER(t)
+			cert, _ := x509.ParseCertificate(der)
+			l := lineWith(t, logsOf(t, v, signed("/notify", map[string]any{
+				"scepTransactionID": "txn-21",
+				"x509Certificate":   map[string]any{"raw": der},
+			})), msg)
+			want := map[string]any{
+				"serial":     "42",
+				"thumbprint": intune.Thumbprint(cert), // exactly what Intune receives
+				"subject":    "CN=device",
+				"not_after":  cert.NotAfter.UTC().Format(time.RFC3339),
+			}
+			for k, w := range want {
+				if l[k] != w {
+					t.Errorf("%s = %v, want %v", k, l[k], w)
+				}
+			}
+			if _, ok := l["duration_ms"].(float64); !ok {
+				t.Errorf("duration_ms = %v", l["duration_ms"])
+			}
+		})
+	}
+}
+
+// A failure notification logs step-ca's reason and the device it was for.
+func TestNotifyFailureLogsReason(t *testing.T) {
+	l := lineWith(t, logsOf(t, &fakeIntune{}, signed("/notify", map[string]any{
+		"scepTransactionID":      "txn-22",
+		"x509CertificateRequest": map[string]any{"raw": testCSR},
+		"scepErrorCode":          2,
+		"scepErrorDescription":   "error when signing new certificate: key is disabled",
+	})), "intune notified")
+	if l["success"] != false || l["subject"] != "CN=dev" ||
+		l["scep_error_description"] != "error when signing new certificate: key is disabled" || l["scep_error_code"] != float64(2) {
+		t.Errorf("log = %v", l)
+	}
+}

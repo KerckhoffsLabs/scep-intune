@@ -33,3 +33,7 @@ func expiryUTC(cert *x509.Certificate) string {
 func serialNumber(cert *x509.Certificate) string {
 	return cert.SerialNumber.String()
 }
+
+// Thumbprint is the certificate thumbprint Intune receives in a success
+// notification (SHA-1, colon-separated upper-case hex), for logging it as such.
+func Thumbprint(cert *x509.Certificate) string { return thumbprintSHA1(cert) }
