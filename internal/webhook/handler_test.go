@@ -7,7 +7,6 @@ import (
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -750,10 +749,9 @@ func TestNotifySuccessLogsCertificate(t *testing.T) {
 				"scepTransactionID": "txn-21",
 				"x509Certificate":   map[string]any{"raw": der},
 			})), msg)
-			sum := sha1.Sum(der) //nolint:gosec // the thumbprint Intune uses
 			want := map[string]any{
 				"serial":     "42",
-				"thumbprint": strings.ToUpper(strings.Join(hexBytes(sum[:]), ":")),
+				"thumbprint": intune.Thumbprint(cert), // exactly what Intune receives
 				"subject":    "CN=device",
 				"not_after":  cert.NotAfter.UTC().Format(time.RFC3339),
 			}
@@ -781,12 +779,4 @@ func TestNotifyFailureLogsReason(t *testing.T) {
 		l["scep_error_description"] != "error when signing new certificate: key is disabled" || l["scep_error_code"] != float64(2) {
 		t.Errorf("log = %v", l)
 	}
-}
-
-func hexBytes(b []byte) []string {
-	out := make([]string, len(b))
-	for i, x := range b {
-		out[i] = fmt.Sprintf("%02x", x)
-	}
-	return out
 }
